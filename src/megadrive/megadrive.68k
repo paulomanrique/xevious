@@ -56,10 +56,10 @@
     .equ    FGV_GAME,       32                  | plane A vscroll per mode
     .equ    FGV_TITLE,      56
     .equ    VBIAS_GAME,     (FGV_GAME+8)&511
-* title bias is +4px vs the game tuning: the bg plane renders 20px below the
+* title bias is +4px vs the game tuning: the bg plane renders 4px below the
 * fg coordinate space (the game tuning registers bg to the SPRITES); the
-* title logo is the one place fg must overlay bg exactly, so the face cells
-* shift down 2 rows (fg_write) and the bg comes up the remaining 4px here
+* title logo is the one place fg must overlay bg exactly (the flashing face
+* is fg over the bg logo), so the bg comes up those 4px on menu screens
     .equ    VBIAS_TITLE,    (FGV_TITLE+12)&511
 
 * HUD panel (window plane, screen columns 34-39, 6 cells wide)
@@ -1859,17 +1859,6 @@ fg_write:
     .ifdef DIAG_NO_FG
     rts
     .endif
-    * title logo face cells sit 2 rows lower than the core draws them: the
-    * bg plane (which carries the rest of the logo) renders 20px below the
-    * fg space, so the face drops 16px here + 4px via VBIAS_TITLE. The fg
-    * shadows keep the core's offsets; every write to these cells (video,
-    * colour, the clear) shifts identically, so the bookkeeping stays sane.
-    cmpi.b  #0x50,d1
-    bcs.b   0f
-    cmpi.b  #1,(md_mode)
-    bne.b   0f
-    addq.w  #2,d0
-0:
     * skip cells that can never be displayed (null command)
     lea     md_fg_cmd_tbl,a0
     move.w  d0,d5
