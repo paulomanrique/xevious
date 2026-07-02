@@ -31,6 +31,11 @@ COMMON_FLAGS = [
 ]
 if DEBUG:
     COMMON_FLAGS += ["--defsym", "DEBUG=1"]
+# pass through extra assembler symbols: py build_md.py [debug] --defsym NAME=V ...
+_args = sys.argv[1:]
+for _i, _a in enumerate(_args):
+    if _a == "--defsym" and _i + 1 < len(_args):
+        COMMON_FLAGS += ["--defsym", _args[_i + 1]]
 
 PLATFORM_SOURCES = [
     ("src/megadrive/header.68k", []),

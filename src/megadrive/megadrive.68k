@@ -5,6 +5,9 @@
     .include "vdpregs.inc"
     .include "xevious.inc"
     .include "graphics_md.68k"
+    .ifndef __sega32x__
+    .include "gfx_namco_md.68k"                 | boot-splash logo (MD only: the
+    .endif                                      |  32X shows its own via the SH-2)
 
     .global md_main
     .global md_vblank
@@ -19,6 +22,8 @@
     .global osd_w_fg_videoram
     .global osd_w_bg_videoram
     .global osd_update_scroll_hw
+    .global md_hud
+    .global md_hud_count
     .global osd_update_sprite_shadow
     .global osd_update_32_sprite_hw
     .global osd_read_dipswitches
@@ -67,7 +72,7 @@
     .equ    FG_OVF_TILE,    GFX_POOL_BASE_TILE+GFX_POOL_TILES-FG_OVF_SLOTS
 * panel glyphs: pre-rendered opaque tiles, independent of the fg cache;
 * placed just below the overflow region at the pool tail
-    .equ    PANEL_GLYPHS,   19
+    .equ    PANEL_GLYPHS,   23
     .equ    PANEL_TILE,     FG_OVF_TILE-PANEL_GLYPHS
 * the title logo's bg patterns are uploaded over the bottom of the sprite pool
 * (enter_title_mode); reserve that many slots so the title sparkle sprite cannot
@@ -84,6 +89,10 @@
     .equ    PG_R,           16
     .equ    PG_SHIP,        17
     .equ    PG_SOLID,       18
+    .equ    PG_G,           19
+    .equ    PG_S,           20
+    .equ    PG_O,           21
+    .equ    PG_E,           22
 * panel text colours (arcade fg colour codes 0-63)
     .equ    PCOL_TEXT,      61                  | white
     .equ    PCOL_LABEL,     38                  | red
@@ -108,7 +117,13 @@
 
 md_main:
     bsr     md_platform_init
+    .ifndef __sega32x__
+    .ifndef DEBUG
+    bsr     md_boot_splash                      | Namco screen after the TMSS
+    .endif                                      | notice (debug builds skip it)
+    .endif
     .ifdef DIAG_FGTEST
+    move.w  #VDPR01_ON,(VDP_CTRL)               | diag runs without the boot hold
 * isolated fg pipeline test: draw a grid of chars without the core
 * row r (4..19), col c (0..27): char = r*2, attr = colour pattern
     moveq   #0,d6                               | row index 0..15
@@ -219,6 +234,33 @@ md_platform_init:
     cmpi.w  #PANEL_W*PANEL_ROWS,d7
     blt.b   7b
 
+* arcade-HUD cell -> VRAM address table: window NT rows 0-1 (score strip)
+* and plane A row 31 (lives row: screen row 27 under the game vscroll)
+    lea     md_hud_addr,a0
+    moveq   #0,d7                               | cell index
+10: move.w  d7,d3
+    ext.l   d3
+    divu    #HUD_COLS,d3                        | low = row, high = col
+    move.w  d3,d5
+    swap    d3                                  | d3 = col, d5 = row
+    cmpi.w  #2,d5
+    beq.b   11f
+    lsl.w   #6,d5                               | window NT row * 64 cells
+    add.w   d3,d5
+    addq.w  #MD_LEFT_COL,d5
+    add.w   d5,d5
+    addi.w  #VRAM_WINDOW_NT,d5
+    bra.b   12f
+11: move.w  #31*64,d5                           | plane A row 31
+    add.w   d3,d5
+    addq.w  #MD_LEFT_COL,d5
+    add.w   d5,d5
+    addi.w  #VRAM_PLANE_A,d5
+12: move.w  d5,(a0)+
+    addq.w  #1,d7
+    cmpi.w  #HUD_CELLS,d7
+    blt.b   10b
+
 * SAT shadow static fields: 2x2 size, link chain, hidden positions
     lea     md_sat_shadow,a0
     moveq   #0,d0
@@ -278,9 +320,60 @@ md_hstest_done:
     move.w  #VBIAS_GAME,(md_vbias)
     move.w  #FGV_GAME,(md_fg_vscroll)
 
-* enable display (interrupts stay off until core enables them)
-    move.w  #VDPR01_ON,(VDP_CTRL)
+* the display stays OFF: md_boot_splash (MD) shows the Namco screen, then the
+* display hold (md_display_hold) reveals the first settled title / real-game
+* screen, hiding the arcade's boot-time attract transition. Same on the 32X:
+* the blanked MD layer reads as black through the SH-2 framebuffer.
+    move.w  #900,(md_hold_timer)                | display-hold safety net
     rts
+
+    .ifndef __sega32x__
+* Namco boot splash: static logo screen on plane B, shown for ~3s between the
+* TMSS notice and the game. Runs before the core starts (interrupts off), so
+* frames are counted by polling the VDP vblank status flag. The logo tiles
+* live in the sprite pool (like the easter egg image); the pool is streamed
+* over on demand once the game runs, and the nametable is wiped here.
+md_boot_splash:
+    move.w  #0x9100,(VDP_CTRL)                  | no window strip over the logo
+    lea     gfx_namco_tiles,a0                  | logo tiles -> sprite pool VRAM
+    VDP_W_VRAM (GFX_POOL_BASE_TILE*32)
+    move.w  #GFX_NAMCO_NTILES*16-1,d7
+1:  move.w  (a0)+,(VDP_DATA)
+    dbf     d7,1b
+    VDP_W_VRAM VRAM_PLANE_B                     | logo nametable -> plane B
+    lea     gfx_namco_nt,a0
+    move.w  #64*28-1,d7
+2:  move.w  (a0)+,d0
+    add.w   #GFX_POOL_BASE_TILE,d0              | tile field is pool-relative
+    move.w  d0,(VDP_DATA)
+    dbf     d7,2b
+    lea     gfx_namco_pal,a0                    | PAL0 = black + Namco red ramp
+    VDP_W_CRAM 0
+    moveq   #16-1,d7
+3:  move.w  (a0)+,(VDP_DATA)
+    dbf     d7,3b
+    move.w  #VDPR01_ON,(VDP_CTRL)
+    move.w  #180-1,d6                           | ~3s at 60Hz
+4:  move.w  (VDP_CTRL),d0                       | wait for the vblank flag...
+    btst    #3,d0
+    beq.b   4b
+5:  move.w  (VDP_CTRL),d0                       | ...then for the next frame
+    btst    #3,d0
+    bne.b   5b
+    dbf     d6,4b
+    move.w  #VDPR01_OFF,(VDP_CTRL)
+    VDP_W_VRAM VRAM_PLANE_B                     | wipe the logo nametable
+    move.w  #64*28-1,d7
+6:  move.w  #0,(VDP_DATA)
+    dbf     d7,6b
+    lea     gfx_palettes_game,a0                | restore PAL0
+    VDP_W_CRAM 0
+    moveq   #16-1,d7
+7:  move.w  (a0)+,(VDP_DATA)
+    dbf     d7,7b
+    move.w  #VDPR17,(VDP_CTRL)                  | window strip back on
+    rts
+    .endif
 
 * DMA d2.w words from 68K address d0.l to VRAM address d1.w
 * (interrupts must already be masked; autoincrement assumed 2)
@@ -350,6 +443,10 @@ md_vblank:
     bhi     md_error
     .endif
     bsr     md_read_pads
+    bsr     md_display_hold                     | blank-screen hold: blank on
+                                                | Start, reveal when ready
+    bsr     md_hud_frame                        | arcade HUD first: its VDP writes
+                                                | must land early in vblank
     bsr     md_check_konami                     | title Konami code -> "modo cheteiro" egg
     .ifdef __sega32x__
     moveq   #0,d0
@@ -377,9 +474,14 @@ md_vblank:
 * 32X: no MD hardware sprites. Turn the SAT shadow into a sprite display list
 * and hand it to the SH-2, which blits every sprite into its framebuffer (no
 * per-scanline limit). The MD VRAM SAT stays cleared, so no MD sprites show.
+* (the HUD display list was already built by md_hud_frame at handler entry)
     clr.w   (md_q_count)                        | drop the VRAM-streaming queue
-    bsr     md_build_dl
-    jsr     md_flush_32x
+    tst.b   (md_boot_done)
+    bne.b   0f
+    clr.w   (md_dl_count)                       | display held: no sprites either
+    bra.b   1f
+0:  bsr     md_build_dl
+1:  jsr     md_flush_32x
     .else
 * upload freshly requested sprite frames, then the sprite table
     move.w  (md_q_count),d7
@@ -408,7 +510,6 @@ sat_dma:
 
     bsr     md_check_mode
     bsr     md_check_menu
-    bsr     md_update_panel
 
     .ifdef DIAG_STATE
 * encode flags in the backdrop colour (left border):
@@ -682,6 +783,16 @@ md_spr_invalidate:
     rts
 
 enter_game_mode:
+* leaving the title for a real game: fallback blank (the Start-edge blank in
+* md_display_hold normally got here first; this covers e.g. the egg's
+* auto-start path)
+    tst.b   (is_real_game)
+    beq.b   0f
+    move.w  #VDPR01_OFF,(VDP_CTRL)
+    clr.b   (md_boot_done)
+    st      (md_hold_start)
+    move.w  #900,(md_hold_timer)
+0:
 * PAL1 = game palette (patterns are resident, nothing to upload)
     lea     gfx_palettes_game+32,a0
     VDP_W_CRAM 32
@@ -771,6 +882,7 @@ panel_glyph_tbl:
     .byte   0x0A,PCOL_LABEL, 0x0C,PCOL_LABEL, 0x1B,PCOL_LABEL
     .byte   CH_SHIP,PCOL_ICON
     .byte   CH_SPACE,PCOL_TEXT                  | solid black
+    .byte   0x10,PCOL_LABEL, 0x1C,PCOL_LABEL, 0x18,PCOL_LABEL, 0x0E,PCOL_LABEL  | 19-22: G,S,O,E
     .align 2
 
 md_panel_init:
@@ -787,49 +899,23 @@ md_panel_init:
     addq.w  #1,d7
     cmpi.w  #PANEL_GLYPHS,d7
     blt.b   1b
-* fill all cells with the opaque black tile
+* fill the right-side strip (columns 34-39, every row) with the opaque black
+* tile: it masks the bg columns the arcade hides under its own HUD panels.
+* The score-bar cells (window rows 0-1, columns 0-33) stay tile 0 (transparent)
+* so the in-game HUD text sits directly over the terrain, like the arcade.
     moveq   #0,d0
 2:  moveq   #PG_SOLID,d1
     bsr     md_panel_putg
     addq.w  #1,d0
     cmpi.w  #PANEL_W*PANEL_ROWS,d0
     blt.b   2b
-* labels
-    lea     panel_str_1up(pc),a2
-    moveq   #0*PANEL_W,d0
-    bsr.b   md_panel_puts
-    lea     panel_str_hi(pc),a2
-    moveq   #3*PANEL_W,d0
-    bsr.b   md_panel_puts
-    lea     panel_str_2up(pc),a2
-    moveq   #6*PANEL_W,d0
-    bsr.b   md_panel_puts
-    lea     panel_str_a(pc),a2
-    moveq   #20*PANEL_W,d0
-    bsr.b   md_panel_puts
-    lea     panel_str_cr(pc),a2
-    move.w  #24*PANEL_W,d0
-    bsr.b   md_panel_puts
+* invalidate the arcade-HUD cell shadow: the VRAM under it was just (re)built,
+* so force a full repaint on the next md_hud_render
+    lea     md_hud_curr,a0
+    move.w  #HUD_CELLS-1,d7
+3:  move.w  #0xFFFF,(a0)+
+    dbf     d7,3b
     movem.l (a7)+,d0-d7/a0-a2
-    rts
-
-panel_str_1up:  .byte 3, 1,PG_U,PG_P            | "1UP"
-panel_str_hi:   .byte 2, PG_H,PG_I              | "HI"
-panel_str_2up:  .byte 3, 2,PG_U,PG_P            | "2UP"
-panel_str_a:    .byte 1, PG_A                   | "A"
-panel_str_cr:   .byte 2, PG_C,PG_R              | "CR"
-    .align 2
-
-* a2 = length-prefixed glyph-id string, d0 = start cell
-md_panel_puts:
-    moveq   #0,d7
-    move.b  (a2)+,d7
-    subq.w  #1,d7
-1:  moveq   #0,d1
-    move.b  (a2)+,d1
-    bsr     md_panel_putg
-    addq.w  #1,d0
-    dbf     d7,1b
     rts
 
 * render char d1 / colour code d2 into panel glyph tile d0 (opaque background)
@@ -844,6 +930,12 @@ md_panel_render_glyph:
     lsl.w   #3,d1
     lea     gfx_fg_chars,a0
     lea     (a0,d1.w),a0
+    * clear-pixel slot: PG_SOLID (window fill) = opaque black, glyphs transparent
+    moveq   #0,d1
+    cmpi.w  #PG_SOLID,d0
+    bne.b   3f
+    moveq   #15,d1
+3:
     * dest tile
     move.w  d0,d3
     addi.w  #PANEL_TILE,d3
@@ -864,8 +956,8 @@ md_panel_render_glyph:
     add.b   d3,d3
     bcc.b   .+6
     or.w    d6,d0                               | set pixel: colour slot
-    bra.b   .+6                                 | (ori #imm below is 4 bytes)
-    ori.w   #15,d0                              | clear pixel: opaque black
+    bra.b   .+4                                 | (clear or.w below is 2 bytes)
+    or.w    d1,d0                               | clear pixel: slot d1 (0=transparent)
     .endr
     move.w  d0,(VDP_DATA)
     dbf     d5,2b
@@ -893,101 +985,382 @@ md_panel_putg:
     movem.l (a7)+,d4-d5/a0
     rts
 
-* render a score (3 BCD bytes at (a2), stored value = score/10) as 6 digits
-* from panel cell d0: digits[1..5] plus the implicit trailing zero
-md_panel_bcd:
-    moveq   #0,d5
-    move.b  (a2)+,d5
-    lsl.l   #8,d5
-    move.b  (a2)+,d5
-    lsl.l   #8,d5
-    move.b  (a2)+,d5                            | 6 BCD digits in bits 23:0
-    lsl.l   #4,d5                               | drop millions, append 0
-    andi.l  #0x00FFFFFF,d5
-    moveq   #0,d6                               | nonzero-seen flag
-    moveq   #6-1,d7
-1:  move.l  d5,d1
-    swap    d1
-    lsr.w   #4,d1
-    andi.w  #0x000F,d1                          | top nibble
-    lsl.l   #4,d5
-    andi.l  #0x00FFFFFF,d5
-    bsr.b   md_panel_digit
-    addq.w  #1,d0
-    dbf     d7,1b
+***************************************************************
+*** Arcade HUD - built as a display list of {fb_x, fb_y, char}.
+*** 32X: rendered by the SH-2 ON TOP of the sprites (the 32X layer covers
+*** even high-priority MD, so there the HUD cannot live on the MD planes).
+*** MD: painted by md_hud_render - scores on the top-2-row window strip,
+*** lives on plane A (high-priority glyph tiles from the panel pool).
+*** Framebuffer pixels: the playfield is fb_x 48..271 (28 cols of 8px),
+*** column c at fb_x = 48 + c*8, row r at fb_y = r*8. Char codes index
+*** gfx_fg_chars (digits 0x00-0x09; A=0x0A.. ; CH_SHIP).
+***************************************************************
+    .equ    HUD_X0, 48                          | playfield left edge (fb px)
+    .equ    HCOL_TEXT, 200                      | CRAM slot: white (scores/digits)
+    .equ    HCOL_LABEL, 201                     | CRAM slot: red (arcade labels)
+* MD cell shadow: 3 rows x 28 playfield columns (window rows 0-1 = score
+* strip, plane A row 31 = lives row)
+    .equ    HUD_COLS, 28
+    .equ    HUD_CELLS, 3*HUD_COLS
+
+* per-frame arcade-HUD driver. Called FIRST in the vblank handler so the VDP
+* writes land while the beam is still far from the score strip (rows 0-1).
+* blank-screen hold. From reset, and again between Start and the game screen
+* being ready, the display is kept OFF so the arcade's raw transition screens
+* (boot attract snap, coined-up/copyright flashes) never show - the player
+* sees black instead. Blanking happens on the Start press itself: reacting
+* to the core (mode flip) would be a frame late and flash the first
+* transition screen. Reveal on a settled title screen, or on a running game:
+* scenario drawn, scrolling enabled and md_menu clear (the game vscroll is
+* latched; the VSRAM flush later this vblank writes it before the first
+* visible frame). A 15s timer is a safety net so the screen can never stay
+* black. On the 32X the same flag empties the SH-2 sprite/HUD lists, and the
+* blanked MD layer shows through the framebuffer as black.
+md_display_hold:
+* Start newly pressed outside a real game (title/demo/hi-scores): a game is
+* about to be set up (console build = free play) - blank now
+    move.b  (md_pad1),d0
+    or.b    (md_pad2),d0
+    move.b  d0,d1
+    move.b  (md_hold_sprev),d2
+    move.b  d0,(md_hold_sprev)
+    not.b   d2
+    and.b   d2,d1                               | newly pressed buttons
+    btst    #7,d1                               | Start?
+    beq.b   mdh_check
+    tst.b   (is_real_game)                      | in-game Start = pause
+    bne.b   mdh_check
+    tst.b   (md_egg_state)                      | egg handles Start itself
+    bne.b   mdh_check
+    move.w  #VDPR01_OFF,(VDP_CTRL)
+    clr.b   (md_boot_done)
+    st      (md_hold_start)                     | game-start hold: only the
+    move.w  #900,(md_hold_timer)                | game-ready path may reveal
+mdh_check:
+    tst.b   (md_boot_done)
+    bne.b   mdh_done
+    subq.w  #1,(md_hold_timer)                  | safety net
+    beq.b   mdh_reveal
+    tst.b   (md_hold_start)
+    bne.b   1f
+    cmpi.b  #1,(md_mode)
+    bne.b   1f
+    tst.b   (md_menu)                           | title settled (vscroll applied)
+    bne.b   mdh_reveal
+1:  tst.b   (is_real_game)
+    beq.b   mdh_done
+    tst.b   (scroll_disabled)                   | game screen ready + scrolling
+    bne.b   mdh_done
+    tst.b   (md_menu)                           | game vscroll latched
+    bne.b   mdh_done
+mdh_reveal:
+    move.w  #VDPR01_ON,(VDP_CTRL)
+    st      (md_boot_done)
+    sf      (md_hold_start)
+mdh_done:
     rts
 
-md_panel_digit:
-    tst.w   d6
-    bne.b   1f                                  | already printing
-    tst.w   d1
-    bne.b   0f
-    cmpi.w  #1,d7                               | keep last two visible
-    bgt.b   2f
-0:  moveq   #1,d6
-1:  bra     md_panel_putg                       | digit glyph id = digit
-2:  moveq   #PG_SOLID,d1
-    bra     md_panel_putg
+md_hud_frame:
+* visibility: never while the display hold is blanking a transition; only
+* once the title sentinel is gone (md_mode 0), i.e. the game scenario is on
+* screen. Then: always in a real game, and in the attract demo (the arcade
+* shows the score bar there too); never on text screens (hi-scores, ...).
+    sf      d0
+    tst.b   (md_boot_done)                      | display held: no HUD either
+    beq.b   md_hud_set
+    tst.b   (md_mode)                           | title still on screen: no HUD
+    bne.b   md_hud_set
+    st      d0
+    tst.b   (is_real_game)
+    bne.b   md_hud_set
+    tst.b   (md_menu)                           | text screen: no HUD
+    beq.b   md_hud_set
+    sf      d0
+md_hud_set:
+    move.b  d0,(md_hud_on)
+    bsr     md_build_hud
+    .ifndef __sega32x__
+    bsr     md_hud_render
+* window: keep VDPR17's right-side strip (it masks the bg columns the arcade
+* hides under its own HUD panels) and add the top 2 rows while the HUD is up.
+* The window plane does not scroll, so the score bar stays put while plane
+* A/B scroll underneath.
+    move.w  #0x9202,d0                          | reg18: window = top 2 rows
+    tst.b   (md_hud_on)
+    bne.b   md_hudwin_set
+    move.w  #0x9200,d0                          | reg18: no top/bottom window
+md_hudwin_set:
+    move.w  d0,(VDP_CTRL)
+    .endif
+    rts
 
-* per-frame panel refresh (called from vblank)
-md_update_panel:
+md_build_hud:
     movem.l d0-d7/a0-a2,-(a7)
-* P1 / P2 scores depending on current player
+    clr.w   (md_hud_count)
+    tst.b   (md_hud_on)
+    beq     mbh_done                            | HUD hidden on title/text screens
+* top labels (row 0) - arcade red
+    move.w  #HCOL_LABEL,d4
+    lea     hud_str_1up(pc),a2
+    move.w  #HUD_X0+2*8,d0
+    moveq   #0,d2
+    bsr     md_hud_puts
+    lea     hud_str_high(pc),a2
+    move.w  #HUD_X0+8*8,d0
+    moveq   #0,d2
+    bsr     md_hud_puts
+    lea     hud_str_score(pc),a2
+    move.w  #HUD_X0+13*8,d0
+    moveq   #0,d2
+    bsr     md_hud_puts
+    lea     hud_str_2up(pc),a2
+    move.w  #HUD_X0+22*8,d0
+    moveq   #0,d2
+    bsr     md_hud_puts
+* scores (row 1): P1 / high / P2 - white (stays white for lives/area/credits)
+    move.w  #HCOL_TEXT,d4
     lea     curr_player_score_msb,a2
     lea     other_player_score_msb,a1
     tst.b   (curr_player)
     beq.b   1f
     exg     a1,a2
-1:  moveq   #1*PANEL_W,d0
-    bsr     md_panel_bcd                        | a2 = P1 score
+1:  move.w  #HUD_X0+1*8,d0
+    moveq   #8,d2
+    bsr     md_hud_bcd
     move.l  a1,a2
-    move.w  #7*PANEL_W,d0
-    bsr     md_panel_bcd
+    move.w  #HUD_X0+21*8,d0
+    moveq   #8,d2
+    bsr     md_hud_bcd
     lea     RAM_high_score,a2
-    moveq   #4*PANEL_W,d0
-    bsr     md_panel_bcd
-* area number (2 digits, decimal)
+    move.w  #HUD_X0+11*8,d0
+    moveq   #8,d2
+    bsr     md_hud_bcd
+* bottom row (27, fb_y 216): area indicator + lives icons - real games only
+* (the demo's lives/area counters are not meaningful)
+    tst.b   (is_real_game)
+    beq     mbh_done
+* area indicator "Ann" at the bottom-left (as on the old side panel)
+    move.w  #HCOL_LABEL,d4
+    move.w  #HUD_X0+0*8,d0                       | 'A' label at col 0
+    moveq   #0x0A,d1
+    move.w  #216,d2
+    bsr     md_hud_putc
+    move.w  #HCOL_TEXT,d4
     move.w  (area),d3
     addq.w  #1,d3
     ext.l   d3
     divu    #10,d3
-    move.w  #20*PANEL_W+2,d0
-    move.w  d3,d1
-    bsr     md_panel_putg
-    addq.w  #1,d0
+    addq.w  #8,d0
+    move.w  d3,d1                                | tens digit
+    bsr     md_hud_putc
+    addq.w  #8,d0
     swap    d3
-    move.w  d3,d1
-    bsr     md_panel_putg
-* credits (BCD byte)
-    moveq   #0,d1
-    move.b  (num_credits),d1
-    move.w  d1,d3
-    lsr.w   #4,d1
-    move.w  #24*PANEL_W+3,d0
-    bsr     md_panel_putg
-    addq.w  #1,d0
-    move.w  d3,d1
-    andi.w  #0x0F,d1
-    bsr     md_panel_putg
-* lives: up to 6 ship icons
+    move.w  d3,d1                                | units digit
+    bsr     md_hud_putc
+* lives icons
     moveq   #0,d5
     move.b  (curr_player_solvalou_left),d5
-    cmpi.w  #PANEL_W,d5
+    cmpi.w  #6,d5
     bls.b   2f
-    moveq   #PANEL_W,d5
-2:  move.w  #26*PANEL_W,d0
+    moveq   #6,d5
+2:  move.w  #HUD_X0+4*8,d0                       | lives icons start at col 4
     moveq   #0,d7
-3:  moveq   #PG_SOLID,d1
-    cmp.w   d5,d7
+3:  cmp.w   d5,d7
     bge.b   4f
-    moveq   #PG_SHIP,d1
-4:  bsr     md_panel_putg
-    addq.w  #1,d0
+    move.w  #CH_SHIP,d1
+    move.w  #216,d2
+    bsr     md_hud_putc
+4:  addq.w  #8,d0
     addq.w  #1,d7
-    cmpi.w  #PANEL_W,d7
+    cmpi.w  #6,d7
     blt.b   3b
+mbh_done:
     movem.l (a7)+,d0-d7/a0-a2
     rts
+
+* a2 = length-prefixed char-code string; d0 = fb_x, d2 = fb_y
+md_hud_puts:
+    movem.l d0-d2/d7/a2,-(a7)
+    moveq   #0,d7
+    move.b  (a2)+,d7
+    subq.w  #1,d7
+    bmi.b   9f
+1:  moveq   #0,d1
+    move.b  (a2)+,d1
+    bsr     md_hud_putc
+    addq.w  #8,d0
+    dbf     d7,1b
+9:  movem.l (a7)+,d0-d2/d7/a2
+    rts
+
+* d0 = fb_x, d1 = char code, d2 = fb_y; appends {fb_x, fb_y, char}; keeps d0-d2
+md_hud_putc:
+    movem.l d1/d3/a0,-(a7)
+    move.w  (md_hud_count),d3
+    cmpi.w  #80,d3
+    bge.b   9f
+    addq.w  #1,(md_hud_count)
+    mulu    #6,d3
+    lea     md_hud,a0
+    lea     (a0,d3.w),a0
+    move.w  d0,(a0)+
+    move.w  d2,(a0)+
+    andi.w  #0x00FF,d1                          | char in low byte
+    move.w  d4,d3
+    lsl.w   #8,d3
+    or.w    d3,d1                               | high byte = colour slot
+    move.w  d1,(a0)+
+9:  movem.l (a7)+,d1/d3/a0
+    rts
+
+* render a score (3 BCD bytes at (a2), value = score/10) as 6 digits from fb_x d0
+md_hud_bcd:
+    movem.l d0-d7/a2,-(a7)
+    moveq   #0,d5
+    move.b  (a2)+,d5
+    lsl.l   #8,d5
+    move.b  (a2)+,d5
+    lsl.l   #8,d5
+    move.b  (a2)+,d5
+    lsl.l   #4,d5
+    andi.l  #0x00FFFFFF,d5
+    moveq   #0,d6
+    moveq   #6-1,d7
+1:  move.l  d5,d1
+    swap    d1
+    lsr.w   #4,d1
+    andi.w  #0x000F,d1
+    lsl.l   #4,d5
+    andi.l  #0x00FFFFFF,d5
+    bsr     md_hud_digit
+    addq.w  #8,d0
+    dbf     d7,1b
+    movem.l (a7)+,d0-d7/a2
+    rts
+
+md_hud_digit:
+    tst.w   d6
+    bne.b   1f
+    tst.w   d1
+    bne.b   0f
+    cmpi.w  #1,d7
+    bgt.b   2f
+0:  moveq   #1,d6
+1:  bra     md_hud_putc                          | digit char code = digit value
+2:  rts                                          | leading zero: emit nothing
+
+hud_str_1up:    .byte 3, 0x01,0x1E,0x19          | "1UP"
+hud_str_2up:    .byte 3, 0x02,0x1E,0x19          | "2UP"
+hud_str_high:   .byte 4, 0x11,0x12,0x10,0x11     | "HIGH"
+hud_str_score:  .byte 5, 0x1C,0x0C,0x18,0x1B,0x0E | "SCORE"
+    .align 2
+    .ifndef __sega32x__
+* === Mega Drive arcade HUD: paint md_hud onto the planes ===
+* md_build_hud (shared) builds the DL; scores go to window NT rows 0-1 (the
+* window ignores scrolling), lives to plane A row 31 (screen row 27 under the
+* game vscroll; the MD game sprites are low priority, so the high-priority
+* glyph tiles draw over them).
+* The write path is INCREMENTAL over a want/current cell-shadow pair: cells
+* whose value changed are written, and every non-empty cell is re-asserted
+* each frame (self-heals if the core's fg layer claims the cell). A naive
+* clear-everything-then-rewrite version was still mid-rewrite when the beam
+* reached the top rows, so lines 0-15 showed cleared/partial cells.
+* char code -> panel glyph id (0xFF = skip)
+md_hud_glyph_map:
+	.byte	0,1,2,3,4,5,6,7,8,9
+	.byte	14,0xFF,15,0xFF,22,0xFF
+	.byte	19,12,13,0xFF,0xFF,0xFF,0xFF,0xFF
+	.byte	21,11,0xFF,16,20,0xFF,10,0xFF
+	.byte	0xFF,0xFF,0xFF,0xFF,0xFF,17
+	.align	2
+md_hud_render:
+	movem.l	d0-d7/a0-a3,-(a7)
+* build the wanted-cell map from the display list
+	lea	md_hud_want,a1
+	moveq	#0,d0
+	move.w	#HUD_CELLS/2-1,d7
+0:	move.l	d0,(a1)+
+	dbf	d7,0b
+	move.w	(md_hud_count),d7
+	beq.b	2f
+	subq.w	#1,d7
+	lea	md_hud,a0
+	lea	md_hud_glyph_map(pc),a2
+	lea	md_hud_want,a1
+1:	move.w	(a0)+,d1	| fb_x
+	move.w	(a0)+,d2	| fb_y
+	move.w	(a0)+,d0	| colour<<8 : char (colour unused on MD:
+	andi.w	#0x00FF,d0	|  the glyph tiles have baked-in colours)
+	cmpi.w	#0x26,d0
+	bcc.b	8f
+	move.b	(a2,d0.w),d0
+	cmpi.b	#0xFF,d0
+	beq.b	8f
+	andi.w	#0x00FF,d0
+	addi.w	#PANEL_TILE,d0
+	ori.w	#0x8000,d0	| priority, PAL0
+	lsr.w	#3,d2	| screen row: 0,1 = score strip, 27 = lives row
+	cmpi.w	#27,d2
+	bne.b	3f
+	moveq	#2,d2
+3:	cmpi.w	#2,d2
+	bhi.b	8f	| any other row: not a HUD cell
+	lsr.w	#3,d1
+	subq.w	#MD_LEFT_COL,d1	| playfield column 0..27
+	cmpi.w	#HUD_COLS,d1
+	bcc.b	8f	| off the strip (unsigned: also catches <0)
+	mulu	#HUD_COLS,d2
+	add.w	d1,d2
+	add.w	d2,d2
+	move.w	d0,(a1,d2.w)
+8:	dbf	d7,1b
+2:
+* flush: (re)write every wanted glyph; clear cells that went empty. Runs at
+* the very top of the vblank handler, so the handful of writes always lands
+* before the beam reaches the score strip.
+	lea	md_hud_want,a1
+	lea	md_hud_curr,a3
+	lea	md_hud_addr,a0
+	move.w	#HUD_CELLS-1,d7
+4:	move.w	(a1)+,d5
+	bne.b	5f	| glyph wanted: always write (self-heal)
+	cmp.w	(a3),d5
+	beq.b	6f	| empty and was empty: skip
+5:	move.w	(a0),d3
+	bsr	md_vram_cmd
+	move.l	d4,(VDP_CTRL)	| vint context: no interrupt masking needed
+	move.w	d5,(VDP_DATA)
+6:	move.w	d5,(a3)+
+	addq.l	#2,a0
+	dbf	d7,4b
+	movem.l	(a7)+,d0-d7/a0-a3
+	rts
+	.endif
+
+	.bss
+	.even
+md_hud:
+	ds.b	6*80
+md_hud_count:
+	ds.w	1
+md_hud_on:
+	ds.b	1
+md_boot_done:
+	ds.b	1	| display revealed (not held blank)
+md_hold_start:
+	ds.b	1	| hold is a game-start hold: only game-ready reveals
+md_hold_sprev:
+	ds.b	1	| previous Start-button state (edge detect)
+	.even
+md_hold_timer:
+	ds.w	1	| hold safety net (frames until forced reveal)
+md_hud_want:
+	ds.w	HUD_CELLS	| wanted cell attrs (0 = empty)
+md_hud_curr:
+	ds.w	HUD_CELLS	| what is in VRAM now (0xFFFF = unknown)
+md_hud_addr:
+	ds.w	HUD_CELLS	| per-cell VRAM address (built at init)
+	.text
 
 ***************************************************************
 *** interrupt control
@@ -1355,6 +1728,11 @@ osd_update_scroll_hw:
 *   screen x(left) = 272 - Y_px               (SAT X = +128 -> 400 - Y_px)
     .equ    SPR_X_BIAS,     400
     .equ    SPR_SLOTS,      (PANEL_TILE-GFX_POOL_BASE_TILE)/4
+    .ifdef  __sega32x__
+    .equ    SPR_CAP,        256                 | SH-2 blits the whole list (framebuffer has no
+    .else                                       | per-line/SAT limit); cost ~ live count, not cap
+    .equ    SPR_CAP,        80                  | MD hardware SAT maximum
+    .endif
 
 * a5 = obj_tbl: build the full SAT shadow + the core's hitbox shadow
 osd_update_sprite_shadow:
@@ -1372,7 +1750,7 @@ osd_update_sprite_shadow:
 * needed far more, dropping quadrants and flickering as the set varied per frame.
     lea     sprite_shadow_msb+63*2,a2           | hitbox shadow for obj 63 (per-object, descend)
     lea     md_sat_shadow,a3                    | SAT write pointer: pack forward from entry 0
-    lea     md_sat_shadow+80*8,a4               | one past the last SAT entry (capacity cap)
+    lea     md_sat_shadow+SPR_CAP*8,a4          | one past the last SAT entry (capacity cap)
     lea     (63*_OBJSIZE,a5),a5                 | caller passes obj 0; start at obj 63
     moveq   #64-1,d7
 obj_loop:
@@ -1401,6 +1779,33 @@ obj_active:
     addq.w  #8,d1
     lsr.w   #1,d1
     move.b  d1,(1,a2)
+* Terrain-anchored ground objects (obj 1..15: Sol, towers, Grobda, ...) ride the
+* terrain scroll. The bg plane scrolls by scroll_cntr>>5, but X_px = _X>>5
+* truncates _X (= base + scroll_cntr) at a different sub-pixel phase, so the
+* borrow toggles and the target shimmers +-1px against the terrain. Re-split the
+* truncation as (base>>5)+(scroll_cntr>>5) so the sprite steps exactly with the
+* bg. (Long axis only; the hitbox above keeps the raw _X so collisions stay put.)
+* The Andor Genesis fortress also lives in obj 1..15 but HOVERS - it is NOT
+* terrain-anchored - so its panels (TYPE 0x41..0x52) are skipped: aligning them
+* would add a phantom +-1px shimmer to a sprite that should move on its own.
+    cmpi.w  #1,d7
+    blt.b   gnd_done
+    cmpi.w  #15,d7
+    bgt.b   gnd_done
+    move.b  (_TYPE,a5),d0
+    cmpi.b  #0x41,d0
+    blt.b   gnd_apply                           | < 0x41: real ground target -> align it
+    cmpi.b  #0x52,d0
+    bls.b   gnd_done                            | 0x41..0x52: Andor Genesis panel (hovers) -> skip
+gnd_apply:
+    move.w  (scroll_cntr),d0
+    move.w  (_X,a5),d2
+    sub.w   d0,d2                               | base = _X - scroll_cntr (fixed per target)
+    lsr.w   #5,d2                               | base >> 5
+    lsr.w   #5,d0                               | scroll_cntr >> 5 (bg scroll phase)
+    add.w   d0,d2
+    andi.w  #0x1FF,d2                           | bg-aligned long-axis pixel
+gnd_done:
     * gather object fields
     moveq   #0,d3
     move.b  (_COLOUR,a5),d3
@@ -1610,7 +2015,7 @@ md_build_dl:
     lea     md_sat_shadow,a0
     lea     md_dl,a1
     moveq   #0,d3                               | entry count
-    moveq   #80-1,d4
+    move.w  #SPR_CAP-1,d4                        | (move.w: SPR_CAP-1 may exceed moveq's 127)
 bdl_loop:
     move.w  (a0),d0                             | SAT Y (0 once we hit the unused tail)
     beq.b   bdl_done
@@ -1774,11 +2179,11 @@ osd_read_dipswitches:
     move.w  #0x7F,d0                            | lives 3, bonus 20K/60K e60K
     move.w  #0x7F,d1                            | difficulty normal, flags=yes
     move.b  (md_pad1),d2
-    andi.b  #0x40,d2                            | A = bomb
+    andi.b	#0x10,d2			| B = bomb (arcade: B = bomb)
     beq.b   1f
     bclr    #0,d1                               | P1 bomb (active low)
 1:  move.b  (md_pad2),d2
-    andi.b  #0x40,d2
+    andi.b	#0x10,d2			| B = bomb (arcade: B = bomb)
     beq.b   2f
     bclr    #4,d1                               | P2 bomb (active low)
 2:  rts
@@ -1816,10 +2221,10 @@ read_inputs_common:
     lea     md_dir_tbl(pc),a1
     move.b  (a1,d0.w),d0
     ori.b   #0xF0,d0                            | bits 4/5 inactive (high)
-    btst    #4,d1                               | B = zap
+    btst	#6,d1				| A = zap (arcade: A = shot)
     beq.b   1f
     bclr    #5,d0                               | fire held (active low)
-    btst    #4,(a0)
+    btst	#6,(a0)
     bne.b   1f
     bclr    #4,d0                               | fire edge (one-shot)
 1:  move.b  d1,(a0)
@@ -1829,6 +2234,10 @@ read_inputs_common:
 * Start edge also inserts while there are no credits (so a bare Start
 * press coins up and the next one starts the game)
 osd_read_coin:
+	.ifne	OPT_FREE_PLAY
+	moveq	#0,d0		| free play: no coins (C unmapped)
+	rts
+	.endif
     moveq   #0,d0
     move.b  (md_pad1),d1
     or.b    (md_pad2),d1
@@ -1981,7 +2390,7 @@ md_coin_prev:       ds.b    1
 
 * sprite machinery
     .align 2
-md_sat_shadow:      ds.b    80*8                | full SAT image, DMA'd per frame
+md_sat_shadow:      ds.b    SPR_CAP*8           | full SAT image, DMA'd per frame
 md_sat_bias:        ds.w    1
 md_frame_stamp:     ds.w    1
 md_spr_ring:        ds.w    1
