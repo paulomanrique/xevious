@@ -427,11 +427,16 @@ def main():
         draw = ImageDraw.Draw(canvas)
         try:
             font = ImageFont.truetype("C:/Windows/Fonts/arialbd.ttf", 22)
+            font2 = ImageFont.truetype("C:/Windows/Fonts/arialbd.ttf", 16)
         except Exception:
-            font = ImageFont.load_default()
+            font = font2 = ImageFont.load_default()
         txt = "Eu sou cheteiro!!!"
         bb = draw.textbbox((0, 0), txt, font=font)
-        draw.text(((W - (bb[2] - bb[0])) // 2, 192), txt, fill=(255, 230, 0), font=font)
+        draw.text(((W - (bb[2] - bb[0])) // 2, 184), txt, fill=(255, 230, 0), font=font)
+        url = "youtube.com/PIXELpuro"
+        bb = draw.textbbox((0, 0), url, font=font2)
+        draw.text(((W - (bb[2] - bb[0])) // 2, 221 - bb[3]), url,
+                  fill=(255, 255, 255), font=font2)
 
         # ---- 32X full-colour egg: the whole 320x224 screen, up to 255 colours
         # (vs the MD's ~28). Pixel value = palette idx + 1 (1..255; 0 stays the
