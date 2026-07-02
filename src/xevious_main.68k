@@ -21,6 +21,13 @@ NO68020 = 1
     .global reveal_sol_tower_flag
     .global reveal_bonus_flag_flag
 	.global	start_area
+    .ifdef __megadrive__
+* used by the MD options screen (platform layer redraws the title through them)
+    .global attract_mode_main_loop
+    .global clear_fg_to_transparent
+    .global display_string
+    .global display_char_B_times
+    .endif
     *.global _end_of_xevious_main_rom
     
 * debugging only
@@ -2170,15 +2177,17 @@ set_solvalou_dXdY:
     move.w    (0,a1,d0.w),(_dX,a5)
     move.w    (2,a1,d0.w),(_dY,a5)
     .ifdef __megadrive__
-    tst.b     invincible_flag                  | "cheteiro" mode: 1.5x Solvalou speed
+    moveq     #0,d1
+    move.b    opt_ship_speed,d1                | 0-2: 1x / 1.25x / 1.5x Solvalou
     jeq       sxy_done
+    addq.w    #4,d1                            | multiplier = (4+level)/4
     move.w    (_dX,a5),d0
-    muls      #3,d0
-    asr.l     #1,d0
+    muls      d1,d0
+    asr.l     #2,d0
     move.w    d0,(_dX,a5)
     move.w    (_dY,a5),d0
-    muls      #3,d0
-    asr.l     #1,d0
+    muls      d1,d0
+    asr.l     #2,d0
     move.w    d0,(_dY,a5)
 sxy_done:
     .endif
@@ -2339,8 +2348,8 @@ main_fn_30__handle_shooting: | $1727
     lea       (4,a0),a1                         | 2nd slot address
     moveq     #2-1,d7                           | 2 copies to make (3 slots)
     .ifdef __megadrive__
-    tst.b     invincible_flag                  | "cheteiro": 6 shot slots (5 copies)
-    jeq       sh_ncopy
+    cmpi.b    #2,opt_fire                      | full cheteiro: 6 shot slots (5 copies)
+    jne       sh_ncopy
     moveq     #5-1,d7
 sh_ncopy:
     .endif
@@ -2357,8 +2366,8 @@ sh_ncopy:
     lea       sprite_shadow_msb+2*0x24,a3
     moveq     #3-1,d7                           | 3 bullet objects
     .ifdef __megadrive__
-    tst.b     invincible_flag                  | "cheteiro": 6 shots on screen
-    jeq       sh_nloop
+    cmpi.b    #2,opt_fire                      | full cheteiro: 6 shots on screen
+    jne       sh_nloop
     moveq     #6-1,d7
 sh_nloop:
     .endif
@@ -2389,9 +2398,12 @@ process_button_1:
     jne     9f                                | no, return
     move.b    (shot_timer_init_value),(a0)      | re-init shot timer
     .ifdef __megadrive__
-    tst.b     invincible_flag                  | "cheteiro" mode: machine-gun fire rate
+    tst.b     opt_fire                         | fire level 1+: rapid fire
     jeq       pb1_rate_done
-    move.b    #4,(a0)                           | ~5x faster than the default 0x14
+    move.b    #0x0A,(a0)                        | 2x the default 0x14
+    cmpi.b    #2,opt_fire
+    jne       pb1_rate_done
+    move.b    #4,(a0)                           | cheteiro: machine gun (~5x)
 pb1_rate_done:
     .endif
     move.b    #1,(shot_flag)                    | flag shooting
@@ -2538,8 +2550,8 @@ init_bombing: | $188C
     move.w    (_dX,a1),d0
     add.w     d0,d0                             | x2
     .ifdef __megadrive__
-    tst.b     invincible_flag                  | "cheteiro" mode: 2x bomb-to-ground speed
-    jeq       bomb_norm_spd
+    cmpi.b    #2,opt_fire                      | full cheteiro: 2x bomb-to-ground speed
+    jne       bomb_norm_spd
     add.w     d0,d0                             | x4
 bomb_norm_spd:
     .endif
@@ -4842,8 +4854,8 @@ main_fn_2__handle_objects: | $3000
     lea       main_2_fn_tbl_2,a6
     move.q    #25-1,d7                          | 25 objects/functions
     .ifdef __megadrive__
-    tst.b     invincible_flag                  | "cheteiro": 0x27-0x29 are extra player shots
-    jeq       mf2_norm
+    cmpi.b    #2,opt_fire                      | full cheteiro: 0x27-0x29 are extra player shots
+    jne       mf2_norm
     lea       (_OBJSIZE*3,a5),a5                | also skip those 3 (a5 -> 0x2A)
     lea       (12,a6),a6                        | a6 -> 0x2A fn slot
     moveq     #22-1,d7                          | dispatch only 0x2A-0x3F (22)
@@ -5076,8 +5088,8 @@ init_new_bullet: | $3287
     lea       obj_tbl+_OBJSIZE*0x27,a0          | 1st bullet
     moveq     #19-1,d7                          | 19 bullets
     .ifdef __megadrive__
-    tst.b     invincible_flag                  | "cheteiro": player shots own 0x27-0x29
-    jeq       inb_norm
+    cmpi.b    #2,opt_fire                      | full cheteiro: player shots own 0x27-0x29
+    jne       inb_norm
     lea       obj_tbl+_OBJSIZE*0x2A,a0          | enemy bullets -> 0x2A-0x39 (16)
     moveq     #16-1,d7
 inb_norm:
@@ -5092,8 +5104,8 @@ find_idle_and_init_radiating_bullet: | $3297
     lea       obj_tbl+_OBJSIZE*0x27,a0          | bullet table
     moveq     #19-1,d7                          | 19 bullets
     .ifdef __megadrive__
-    tst.b     invincible_flag                  | "cheteiro": player shots own 0x27-0x29
-    jeq       fir_norm
+    cmpi.b    #2,opt_fire                      | full cheteiro: player shots own 0x27-0x29
+    jne       fir_norm
     lea       obj_tbl+_OBJSIZE*0x2A,a0          | enemy bullets -> 0x2A-0x39 (16)
     moveq     #16-1,d7
 fir_norm:

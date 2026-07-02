@@ -102,6 +102,8 @@
     .global flying_enemy_type_offset_tbl_pointer
     .global flying_enemy_type_tbl_pointer
     .global invincible_flag
+    .global opt_ship_speed
+    .global opt_fire
     .endif
 
     .bss
@@ -291,4 +293,8 @@ flying_enemy_type_tbl_pointer:          ds.l  1
 * keeps it in .text which is ROM on a cartridge, so the Konami "cheteiro" code
 * can't set it there -- relocate to RAM like the table pointers above.
 invincible_flag:                        ds.b  1
+* options-screen levels (0 = arcade default; the "cheteiro" egg maxes them):
+* ship speed 0-2 (1x/1.25x/1.5x), fire 0-2 (normal/rapid/full cheteiro)
+opt_ship_speed:                         ds.b  1
+opt_fire:                               ds.b  1
     .endif
