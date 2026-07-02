@@ -64,12 +64,18 @@
     .equ    PANEL_ROWS,     28
     .equ    SOLID_SLOT,     GFX_FG_CACHE_TILES-1 | reserved opaque-black tile
 
-* fg cache overflow: title-type screens (logo, hiscore table) need more than
-* 128 live (char,colour) combos; borrow the tail of the sprite pool while in
-* title mode (sprites are idle there), purged when gameplay starts
+* fg cache overflow: text/logo-heavy screens (title, hiscore table, the
+* demo's yellow logo) need more than 64 live (char,colour) combos. The
+* overflow tiles live at the tail of the sprite pool, PAST the panel glyphs
+* and the sprite streamer's reach (SPR_SLOTS stops at PANEL_TILE), so they
+* are safe in every mode - the cache uses them unconditionally.
     .equ    FG_OVF_SLOTS,   96
     .equ    FG_TOTAL_SLOTS, GFX_FG_CACHE_TILES+FG_OVF_SLOTS
     .equ    FG_OVF_TILE,    GFX_POOL_BASE_TILE+GFX_POOL_TILES-FG_OVF_SLOTS
+* the title logo's flashing metallic face renders into this fixed slot,
+* displayed through PAL1 (title palette) entry 12 - unused by the title bg;
+* md_logo_flash animates that CRAM entry to mirror the arcade flash
+    .equ    LOGO_FACE_SLOT, 12
 * panel glyphs: pre-rendered opaque tiles, independent of the fg cache;
 * placed just below the overflow region at the pool tail
     .equ    PANEL_GLYPHS,   23
@@ -447,7 +453,9 @@ md_vblank:
                                                 | Start, reveal when ready
     bsr     md_hud_frame                        | arcade HUD first: its VDP writes
                                                 | must land early in vblank
+    bsr     md_logo_flash                       | title logo face colour cycle
     bsr     md_check_konami                     | title Konami code -> "modo cheteiro" egg
+    bsr     md_check_options                    | title C button -> options screen
     .ifdef __sega32x__
     moveq   #0,d0
     tst.b   (md_egg_state)
@@ -457,6 +465,8 @@ md_vblank:
     .endif
     tst.b   (md_egg_state)
     bne     md_egg_frame                        | egg up: skip the normal frame + core tick
+    tst.b   (md_opt_state)
+    bne     md_options_frame                    | options up: same, menu owns the frame
 
 * flush plane B vscroll. The player flies UP, so terrain must scroll DOWN as
 * the core's scroll counter increases; on MD that means INCREASING vscroll.
@@ -578,6 +588,8 @@ konami_tbl:
 md_check_konami:
     tst.b   (md_egg_state)
     bne     kk_ret                              | egg already up: idle
+    tst.b   (md_opt_state)
+    bne     kk_ret                              | options screen up: idle
     cmpi.b  #1,(md_mode)
     bne     kk_idle                             | only on the title screen
     move.b  (md_pad1),d0
@@ -637,6 +649,8 @@ md_egg_done:
 md_egg_enter:
     move.w  #VDPR01_OFF,(VDP_CTRL)              | blank while we rebuild VRAM
     move.b  #1,(invincible_flag)               | god mode ("cheteiro")
+    move.b  #2,(opt_ship_speed)                 | ...and everything else maxed
+    move.b  #2,(opt_fire)
     bsr     osd_sound_unmute                   | attract muted sound; turn it back on
     moveq   #CHETEIRO_SND,d0
     bsr     osd_sound_start                    | play the jingle
@@ -729,6 +743,259 @@ md_redraw_all:
     movem.l (a7)+,d0-d7/a0-a6
     rts
 
+* ===========================================================================
+* Options screen. C on the title opens it; the core is frozen (tick skipped)
+* while it is up. Up/Down move the cursor, Left/Right change the level,
+* Start or C closes it. Levels apply immediately (session only, RAM):
+*   SHOT   NORMAL / RAPID / CHETEIRO   (opt_fire)
+*   SPEED  NORMAL / FAST / CHETEIRO    (opt_ship_speed)
+*   SHIELD OFF / ON                    (invincible_flag)
+* The menu is drawn with the core's own display_string/fg pipeline over the
+* title backdrop (fg text cleared first); on exit the attract thread is
+* pointed back at the title stage, which redraws the screen from scratch.
+* ===========================================================================
+    .equ    OPT_ITEMS,  3
+    .equ    OPT_ROW0,   15                      | arcade screen row of item 0
+
+* C newly pressed on a settled title -> open
+md_check_options:
+    move.b  (md_pad1),d0
+    move.b  (md_opt_cprev),d1
+    move.b  d0,(md_opt_cprev)
+    not.b   d1
+    and.b   d0,d1                               | newly pressed buttons
+    tst.b   (md_opt_state)
+    bne.b   9f
+    tst.b   (md_egg_state)
+    bne.b   9f
+    cmpi.b  #1,(md_mode)
+    bne.b   9f
+    tst.b   (md_boot_done)                      | not while blanked
+    beq.b   9f
+    btst    #5,d1                               | C button
+    beq.b   9f
+    move.b  #1,(md_opt_state)
+9:  rts
+
+* per-frame handler (md_vblank jumps here while md_opt_state != 0)
+md_options_frame:
+    move.b  (md_opt_state),d0
+    subq.b  #1,d0
+    beq     md_opt_enter                        | state 1: build the screen
+    subq.b  #1,d0
+    bne     md_opt_exit                         | state 3: back to the title
+* state 2: navigation
+    move.b  (md_pad1),d0
+    move.b  (md_opt_prev),d1
+    move.b  d0,(md_opt_prev)
+    not.b   d1
+    and.b   d0,d1                               | newly pressed buttons
+    beq     md_opt_done
+    btst    #7,d1                               | Start: close
+    bne.b   mo_close
+    btst    #5,d1                               | C: close
+    beq.b   mo_nav
+mo_close:
+    move.b  #3,(md_opt_state)
+    bra     md_opt_done
+mo_nav:
+    move.b  (md_opt_cursor),d2
+    btst    #0,d1                               | Up
+    beq.b   1f
+    subq.b  #1,d2
+    bpl.b   0f
+    moveq   #OPT_ITEMS-1,d2
+0:  move.b  d2,(md_opt_cursor)
+    bsr     md_opt_draw_items
+    bra     md_opt_done
+1:  btst    #1,d1                               | Down
+    beq.b   2f
+    addq.b  #1,d2
+    cmpi.b  #OPT_ITEMS,d2
+    blo.b   0b
+    moveq   #0,d2
+    bra.b   0b
+2:  moveq   #0,d3
+    move.b  d2,d3
+    add.w   d3,d3
+    add.w   d3,d3
+    lea     md_opt_var_tbl(pc),a0
+    move.l  (a0,d3.w),a1                        | a1 -> option variable
+    lsr.w   #2,d3
+    lea     md_opt_max_tbl(pc),a0
+    move.b  (a0,d3.w),d4                        | max level for this option
+    move.b  (a1),d5
+    btst    #2,d1                               | Left: level down
+    beq.b   3f
+    subq.b  #1,d5
+    bpl.b   4f
+    moveq   #0,d5
+    bra.b   4f
+3:  btst    #3,d1                               | Right: level up
+    beq     md_opt_done
+    addq.b  #1,d5
+    cmp.b   d4,d5
+    bls.b   4f
+    move.b  d4,d5
+4:  move.b  d5,(a1)
+    bsr     md_opt_draw_items
+    bra     md_opt_done
+
+md_opt_enter:
+* hide the sprites: zero only the SAT-shadow Ys (like the egg) and flush
+    lea     md_sat_shadow,a0
+    move.w  #80-1,d7
+1:  clr.w   (a0)
+    lea     (8,a0),a0
+    dbf     d7,1b
+    move.l  #md_sat_shadow,d0
+    move.w  #VRAM_SAT,d1
+    move.w  #320,d2
+    bsr     md_dma
+* wipe the title's fg text, then draw the menu over the logo backdrop
+    jsr     clear_fg_to_transparent
+    bsr     md_opt_draw_static
+    bsr     md_opt_draw_items
+    move.b  (md_pad1),(md_opt_prev)
+    move.b  #2,(md_opt_state)
+    bra     md_opt_done
+
+md_opt_exit:
+* point the attract thread back at the title stage: next tick it redraws
+* the whole title screen from scratch (the menu overwrote the fg layer)
+    clr.b   (obj_tbl+_OBJSIZE*0x0F)             | drop the leftover sparkle
+    move.w  #2,(attract_mode_stage)
+    move.l  #attract_mode_main_loop,(main_fn_tbl_RAM)
+    clr.b   (md_opt_state)
+md_opt_done:
+    movem.l (a7)+,d0-d7/a0-a6
+    rte
+
+* header + exit hint (drawn once)
+md_opt_draw_static:
+    lea     mo_str_title(pc),a0
+    move.w  #0x100C,d0                          | "OPTIONS" centered, srow 12
+    moveq   #7,d7
+    moveq   #BANK_FG_VIDEORAM,d2
+    jsr     display_string
+    move.w  #0x100C,d0
+    moveq   #7,d7
+    moveq   #BANK_FG_COLORRAM,d2
+    moveq   #0x1A,d1                            | red
+    jsr     display_char_B_times
+    lea     mo_str_hint(pc),a0
+    move.w  #0x1517,d0                          | "PUSH START TO EXIT", srow 23
+    moveq   #18,d7
+    moveq   #BANK_FG_VIDEORAM,d2
+    jsr     display_string
+    rts
+
+* redraw the option lines: cursor ship, 8-char label, 8-char value
+md_opt_draw_items:
+    moveq   #0,d6                               | item index
+moi_line:
+* d5 = arcade screen row for this item
+    moveq   #0,d5
+    move.b  d6,d5
+    add.b   d5,d5
+    addi.b  #OPT_ROW0,d5
+* cursor cell (left of the label): Solvalou icon on the selected line
+    move.w  #0x1600,d0
+    move.b  d5,d0
+    moveq   #CH_SPACE,d1
+    move.b  (md_opt_cursor),d3
+    cmp.b   d6,d3
+    bne.b   1f
+    moveq   #CH_SHIP,d1
+1:  moveq   #1,d7
+    moveq   #BANK_FG_VIDEORAM,d2
+    movem.l d5-d6,-(a7)
+    jsr     display_char_B_times
+    movem.l (a7)+,d5-d6
+    move.w  #0x1600,d0
+    move.b  d5,d0
+    moveq   #0x2A,d1                            | ship-icon colour
+    moveq   #1,d7
+    moveq   #BANK_FG_COLORRAM,d2
+    movem.l d5-d6,-(a7)
+    jsr     display_char_B_times
+    movem.l (a7)+,d5-d6
+* label (8 chars from mo_labels[item])
+    move.w  #0x1400,d0
+    move.b  d5,d0
+    moveq   #0,d3
+    move.b  d6,d3
+    lsl.w   #3,d3
+    lea     mo_labels(pc),a0
+    lea     (a0,d3.w),a0
+    moveq   #8,d7
+    moveq   #BANK_FG_VIDEORAM,d2
+    movem.l d5-d6,-(a7)
+    jsr     display_string
+    movem.l (a7)+,d5-d6
+* value (8 chars from mo_values[item*3 + level])
+    move.w  #0x0C00,d0
+    move.b  d5,d0
+    moveq   #0,d3
+    move.b  d6,d3
+    add.w   d3,d3
+    add.w   d3,d3
+    lea     md_opt_var_tbl(pc),a0
+    move.l  (a0,d3.w),a1
+    moveq   #0,d4
+    move.b  (a1),d4                             | current level
+    lsl.w   #3,d4
+    moveq   #0,d3
+    move.b  d6,d3
+    mulu    #24,d3
+    add.w   d4,d3
+    lea     mo_values(pc),a0
+    lea     (a0,d3.w),a0
+    moveq   #8,d7
+    moveq   #BANK_FG_VIDEORAM,d2
+    movem.l d5-d6,-(a7)
+    jsr     display_string
+    movem.l (a7)+,d5-d6
+* line colour: selected = yellow, others = white (default attr 0)
+    move.w  #0x1400,d0
+    move.b  d5,d0
+    moveq   #0,d1
+    move.b  (md_opt_cursor),d3
+    cmp.b   d6,d3
+    bne.b   2f
+    moveq   #0x1B,d1                            | yellow
+2:  moveq   #16,d7
+    moveq   #BANK_FG_COLORRAM,d2
+    movem.l d5-d6,-(a7)
+    jsr     display_char_B_times
+    movem.l (a7)+,d5-d6
+    addq.w  #1,d6
+    cmpi.w  #OPT_ITEMS,d6
+    blt     moi_line
+    rts
+
+mo_str_title:   .byte 0x18,0x19,0x1D,0x12,0x18,0x17,0x1C                    | "OPTIONS"
+mo_str_hint:    .byte 0x19,0x1E,0x1C,0x11,0x24,0x1C,0x1D,0x0A,0x1B,0x1D    | "PUSH START"
+                .byte 0x24,0x1D,0x18,0x24,0x0E,0x21,0x12,0x1D              | " TO EXIT"
+mo_labels:
+    .byte 0x1C,0x11,0x18,0x1D,0x24,0x24,0x24,0x24                          | "SHOT"
+    .byte 0x1C,0x19,0x0E,0x0E,0x0D,0x24,0x24,0x24                          | "SPEED"
+    .byte 0x1C,0x11,0x12,0x0E,0x15,0x0D,0x24,0x24                          | "SHIELD"
+mo_values:
+    .byte 0x17,0x18,0x1B,0x16,0x0A,0x15,0x24,0x24                          | "NORMAL"
+    .byte 0x1B,0x0A,0x19,0x12,0x0D,0x24,0x24,0x24                          | "RAPID"
+    .byte 0x0C,0x11,0x0E,0x1D,0x0E,0x12,0x1B,0x18                          | "CHETEIRO"
+    .byte 0x17,0x18,0x1B,0x16,0x0A,0x15,0x24,0x24                          | "NORMAL"
+    .byte 0x0F,0x0A,0x1C,0x1D,0x24,0x24,0x24,0x24                          | "FAST"
+    .byte 0x0C,0x11,0x0E,0x1D,0x0E,0x12,0x1B,0x18                          | "CHETEIRO"
+    .byte 0x18,0x0F,0x0F,0x24,0x24,0x24,0x24,0x24                          | "OFF"
+    .byte 0x18,0x17,0x24,0x24,0x24,0x24,0x24,0x24                          | "ON"
+    .byte 0x24,0x24,0x24,0x24,0x24,0x24,0x24,0x24                          | (unused)
+    .align 2
+md_opt_var_tbl: .long opt_fire, opt_ship_speed, invincible_flag
+md_opt_max_tbl: .byte 2,2,1
+    .align 2
+
 * title <-> game mode switch, detected via core bg shadow sentinel
 * (same trick as the Amiga port: title screen has tile 0xCD at 0x60E)
 md_check_mode:
@@ -783,16 +1050,14 @@ md_spr_invalidate:
     rts
 
 enter_game_mode:
-* leaving the title for a real game: fallback blank (the Start-edge blank in
-* md_display_hold normally got here first; this covers e.g. the egg's
-* auto-start path)
-    tst.b   (is_real_game)
-    beq.b   0f
+* leaving the title - for a real game (Start) or for the attract rolling
+* into its demo: blank until the scenario is drawn and scrolling, so the
+* arcade's raw setup screens (coined-up/copyright flashes, demo assembly)
+* never show. (For Start the edge-blank in md_display_hold got here first.)
     move.w  #VDPR01_OFF,(VDP_CTRL)
     clr.b   (md_boot_done)
     st      (md_hold_start)
     move.w  #900,(md_hold_timer)
-0:
 * PAL1 = game palette (patterns are resident, nothing to upload)
     lea     gfx_palettes_game+32,a0
     VDP_W_CRAM 32
@@ -841,26 +1106,9 @@ in_action:
     clr.b   (md_menu)
     move.w  #VBIAS_GAME,(md_vbias)
     move.w  #FGV_GAME,(md_fg_vscroll)
-* purge fg overflow slots: their tiles belong to the sprite pool in-game
-    lea     md_fg_slot_refs+GFX_FG_CACHE_TILES*2,a0
-    lea     md_fg_slot_key+GFX_FG_CACHE_TILES*2,a1
-    lea     md_fg_key_slot,a2
-    move.w  #FG_OVF_SLOTS-1,d7
-2:  clr.w   (a0)+
-    move.w  (a1),d0
-    cmpi.w  #0x1FFF,d0
-    bhi.b   3f                                  | 0xFFFF = unused
-    clr.b   (a2,d0.w)
-3:  move.w  #0xFFFF,(a1)+
-    dbf     d7,2b
-* drop cell references into the purged range
-    lea     md_fg_cell_slot,a0
-    move.w  #0x800-1,d7
-4:  cmpi.w  #GFX_FG_CACHE_TILES+1,(a0)
-    blt.b   5f
-    clr.w   (a0)
-5:  addq.l  #2,a0
-    dbf     d7,4b
+* (no overflow purge: the overflow tiles sit past the sprite streamer's
+* reach, so the cache keeps them in every mode - the demo's yellow logo
+* needs more than the 64 base slots)
     rts
 
 ***************************************************************
@@ -1032,6 +1280,8 @@ md_display_hold:
     bne.b   mdh_check
     tst.b   (md_egg_state)                      | egg handles Start itself
     bne.b   mdh_check
+    tst.b   (md_opt_state)                      | options exit, not a game start
+    bne.b   mdh_check
     move.w  #VDPR01_OFF,(VDP_CTRL)
     clr.b   (md_boot_done)
     st      (md_hold_start)                     | game-start hold: only the
@@ -1047,10 +1297,8 @@ mdh_check:
     bne.b   1f
     tst.b   (md_menu)                           | title settled (vscroll applied)
     bne.b   mdh_reveal
-1:  tst.b   (is_real_game)
-    beq.b   mdh_done
-    tst.b   (scroll_disabled)                   | game screen ready + scrolling
-    bne.b   mdh_done
+1:  tst.b   (scroll_disabled)                   | action screen ready + scrolling
+    bne.b   mdh_done                            | (real game or the attract demo)
     tst.b   (md_menu)                           | game vscroll latched
     bne.b   mdh_done
 mdh_reveal:
@@ -1059,6 +1307,37 @@ mdh_reveal:
     sf      (md_hold_start)
 mdh_done:
     rts
+
+* title logo face flash: the arcade flashes the logo's metallic face by
+* rewriting the fg overlay's colour attribute every other frame. The face
+* tiles render once into LOGO_FACE_SLOT shown through PAL1; here the core's
+* current flash colour (fg colorram shadow of the first face cell) is mapped
+* through the fg colour map to its nearest PAL0 colour and mirrored into
+* that PAL1 CRAM entry - one CRAM write per frame reproduces the flash.
+md_logo_flash:
+    cmpi.b  #1,(md_mode)                        | title screen only
+    bne.b   9f
+    tst.b   (md_egg_state)                      | egg owns the palettes
+    bne.b   9f
+    lea     fg_colorram,a0
+    moveq   #0,d0
+    move.b  (0x15*64+0x0B,a0),d0                | first face cell attr
+    moveq   #0,d1                               | attr -> colour code:
+    move.b  d0,d1                               |  bits[5:2] -> code[3:0]
+    lsr.w   #2,d1                               |  bits[1:0] -> code[5:4]
+    andi.w  #0x0F,d1
+    andi.w  #3,d0
+    lsl.w   #4,d0
+    or.w    d0,d1
+    lea     gfx_fg_color_map,a0
+    moveq   #0,d0
+    move.b  (a0,d1.w),d0                        | nearest PAL0 slot
+    add.w   d0,d0
+    lea     gfx_palettes_game,a0
+    move.w  (a0,d0.w),d0                        | its MD colour word
+    VDP_W_CRAM (2*(16+LOGO_FACE_SLOT))          | -> PAL1 face slot
+    move.w  d0,(VDP_DATA)
+9:  rts
 
 md_hud_frame:
 * visibility: never while the display hold is blanking a transition; only
@@ -1351,6 +1630,14 @@ md_hold_start:
 	ds.b	1	| hold is a game-start hold: only game-ready reveals
 md_hold_sprev:
 	ds.b	1	| previous Start-button state (edge detect)
+md_opt_state:
+	ds.b	1	| options screen: 0 off / 1 enter / 2 run / 3 exit
+md_opt_prev:
+	ds.b	1	| pad state inside the options screen (edge detect)
+md_opt_cprev:
+	ds.b	1	| pad state for the C-opens-options edge
+md_opt_cursor:
+	ds.b	1	| selected option 0..2
 	.even
 md_hold_timer:
 	ds.w	1	| hold safety net (frames until forced reveal)
@@ -1432,13 +1719,6 @@ fg_write:
     .ifdef DIAG_NO_FG
     rts
     .endif
-    * The core draws the title logo's metallic face as a separate fg graphic
-    * (char codes >= 0x50). The bg layer already carries the complete logo
-    * (blue/cyan/white), and the arcade's fg/bg split doesn't reproduce
-    * cleanly here, so suppress those fg graphic tiles. In-field fg is only
-    * text + the ship-count icon (all < 0x50), so gameplay is unaffected.
-    cmpi.b  #0x50,d1
-    bcc     fg_skip
     * skip cells that can never be displayed (null command)
     lea     md_fg_cmd_tbl,a0
     move.w  d0,d5
@@ -1446,6 +1726,20 @@ fg_write:
     add.w   d5,d5
     tst.l   (a0,d5.w)
     beq     fg_skip
+    * Chars >= 0x50 are the logo's graphic set (the title logo's metallic
+    * face + the demo's flat yellow logo). On the title the face renders
+    * into a FIXED slot displayed through PAL1 (title palette) entry
+    * LOGO_FACE_SLOT, unused by the bg: the arcade's colour flashing then
+    * costs one CRAM write per frame (md_logo_flash mirrors the core's
+    * flash attribute) instead of re-rendering ~60 cache tiles per step.
+    * Off the title (the demo) they take the normal colour path (yellow).
+    cmpi.b  #0x50,d1
+    bcs.b   fg_col_norm
+    cmpi.b  #1,(md_mode)
+    bne.b   fg_col_norm
+    moveq   #LOGO_FACE_SLOT,d3
+    bra.b   fg_col_done
+fg_col_norm:
     * colour6 = attr[5:2] -> bits 3:0, attr[1:0] -> bits 5:4 (see OSD spec)
     moveq   #0,d3
     move.b  d2,d3
@@ -1459,6 +1753,7 @@ fg_write:
     * cache key = colour_slot<<8 | char
     lea     gfx_fg_color_map,a0
     move.b  (a0,d3.w),d3                        | PAL0 slot 1..15
+fg_col_done:
     lsl.w   #8,d3
     moveq   #0,d4
     move.b  d1,d4
@@ -1492,6 +1787,12 @@ fg_write:
     bsr     md_fg_slot_tile
     move.w  d5,d4
     ori.w   #0x8000,d4                          | priority, PAL0
+    cmpi.b  #0x50,d3                            | key low byte = char; logo face
+    bcs.b   5f                                  | cells display through PAL1 so
+    cmpi.b  #1,(md_mode)                        | the CRAM flash slot colours them
+    bne.b   5f
+    ori.w   #0x2000,d4
+5:
     * arcade flips (rotated screen): attr b7 -> MD Hflip (b11), b6 -> Vflip (b12)
     moveq   #0,d5
     btst    #7,d2
@@ -1516,15 +1817,11 @@ fg_skip:
     rts
 
 * allocate fg cache slot for key d3 (slot<<8|char); returns d4 = slot+1
-* skips slots still referenced by on-screen cells; title mode may use the
-* overflow slots; clobbers d1/d5/a0/a1
+* skips slots still referenced by on-screen cells; clobbers d1/d5/a0/a1
 fg_cache_alloc:
     move.w  d2,-(a7)                            | caller's attr
-    move.w  #GFX_FG_CACHE_TILES,d1              | slot limit (action mode)
-    tst.b   (md_menu)
-    beq.b   0f
-    move.w  #FG_TOTAL_SLOTS,d1                  | menu screens: extended
-0:  move.w  (md_fg_ring),d4
+    move.w  #FG_TOTAL_SLOTS,d1                  | overflow region is always safe
+    move.w  (md_fg_ring),d4
     move.w  d1,d5
     subq.w  #1,d5
 find_free_slot:
@@ -2320,6 +2617,17 @@ osd_read_high_scores:
 
 * a0 = source high-score table
 osd_write_high_scores:
+* cheats active (options screen / cheteiro): keep the session table but
+* don't persist it to SRAM, like the Amiga port refuses to save with cheats
+    tst.b   (invincible_flag)
+    bne.b   hs_no_save
+    tst.b   (opt_ship_speed)
+    bne.b   hs_no_save
+    tst.b   (opt_fire)
+    beq.b   hs_do_save
+hs_no_save:
+    rts
+hs_do_save:
     movem.l d0-d2/d7/a0-a2,-(a7)
     lea     (SRAM_BASE),a2
 * signature
