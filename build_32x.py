@@ -13,13 +13,15 @@ One .32x ROM holds two programs:
   m_main / slave. Phase 1 keeps the framebuffer OFF so the MD video shows.
 
 The toolchain (m68k-elf + sh-elf, gcc 15.2.0) lives in WSL Arch under ~/mars
-(see the sega-32x-toolchain memory). Output: bin/xevious_32x.32x
+(see the sega-32x-toolchain memory). Output: bin/xevious_32x-<VERSION>.32x
 
 Usage: py build_32x.py [debug]
 """
 import os
 import subprocess
 import sys
+
+VERSION = "alpha-0.03"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEBUG = "debug" in sys.argv[1:]
@@ -123,11 +125,12 @@ def main():
     print("  sh-2  -> xevious_32x.elf")
 
     # ---- pack the ROM ----
+    rom = "bin/xevious_32x-%s.32x" % VERSION
     run("objcopy", "%s -O binary '%s/xevious_32x.elf' '%s/temp.bin'" % (SHOBJC, OBJ, OBJ))
-    run("pad", "dd if='%s/temp.bin' of='%s/bin/xevious_32x-alpha-0.02.32x' bs=8192 conv=sync 2>/dev/null"
-        % (OBJ, PROJ))
-    sz = wsl("stat -c%%s '%s/bin/xevious_32x-alpha-0.02.32x'" % PROJ, capture=True).stdout.strip()
-    print("[32x] -> bin/xevious_32x-alpha-0.02.32x  (%s bytes)" % sz)
+    run("pad", "dd if='%s/temp.bin' of='%s/%s' bs=8192 conv=sync 2>/dev/null"
+        % (OBJ, PROJ, rom))
+    sz = wsl("stat -c%%s '%s/%s'" % (PROJ, rom), capture=True).stdout.strip()
+    print("[32x] -> %s  (%s bytes)" % (rom, sz))
 
 
 if __name__ == "__main__":

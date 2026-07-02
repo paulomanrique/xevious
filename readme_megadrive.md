@@ -46,7 +46,7 @@ py tools/extract_tabvol.py                   # PCM4 volume table (once)
 py build_md.py                               # assemble + link + checksum
 ```
 
-`make -f makefile.md` runs all of the above. Output: `bin/xevious_md.bin`
+`make -f makefile.md` runs all of the above. Output: `bin/xevious_md-<version>.bin`
 (1 MB, region JUE / region-free). `py build_md.py debug` builds a faster-to-
 inspect variant; `--defsym MD_AUTOPLAY=1` auto-starts a real game for testing.
 

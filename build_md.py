@@ -3,7 +3,7 @@
 Usage: py build_md.py [debug]
 - assembles core + megadrive OSD layer with the SGDK m68k-elf toolchain
 - links with src/megadrive/megadrive.x, extracts binary, pads + checksums
-Output: bin/xevious_md.bin (+ xevious_md.map, listing files in obj/md)
+Output: bin/xevious_md-<VERSION>.bin (+ xevious_md.map, listings in obj/md)
 
 The game core is linked in once src/megadrive/graphics_md.68k has been
 generated (M2+); before that the skeleton platform layer builds alone.
@@ -16,10 +16,12 @@ AS = os.path.join(SGDK_BIN, "as.exe")
 LD = os.path.join(SGDK_BIN, "ld.exe")
 OBJCOPY = os.path.join(SGDK_BIN, "objcopy.exe")
 
+VERSION = "alpha-0.03"
+
 ROOT = os.path.dirname(os.path.abspath(__file__))
 OBJ = os.path.join(ROOT, "obj", "md")
 BIN = os.path.join(ROOT, "bin")
-ROM = os.path.join(BIN, "xevious_md.bin")
+ROM = os.path.join(BIN, "xevious_md-%s.bin" % VERSION)
 
 DEBUG = "debug" in sys.argv[1:]
 

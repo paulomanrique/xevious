@@ -84,7 +84,7 @@ Requires the SGDK m68k-elf toolchain and Python 3 with Pillow. Short version:
 ```sh
 py assets/megadrive/convert_graphics_md.py   # arcade gfx -> MD tiles / palettes
 py assets/megadrive/convert_sounds_md.py     # WAVs -> 16 kHz PCM samples
-py build_md.py                               # assemble + link -> bin/xevious_md.bin
+py build_md.py                               # assemble + link -> bin/xevious_md-<ver>.bin
 ```
 
 Full details (and the original Neo Geo / Amiga build steps) are in
