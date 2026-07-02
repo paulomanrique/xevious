@@ -56,11 +56,14 @@
     .equ    FGV_GAME,       32                  | plane A vscroll per mode
     .equ    FGV_TITLE,      56
     .equ    VBIAS_GAME,     (FGV_GAME+8)&511
-* title bias is +4px vs the game tuning: the bg plane renders 4px below the
-* fg coordinate space (the game tuning registers bg to the SPRITES); the
-* title logo is the one place fg must overlay bg exactly (the flashing face
-* is fg over the bg logo), so the bg comes up those 4px on menu screens
-    .equ    VBIAS_TITLE,    (FGV_TITLE+12)&511
+* menu-screen bias is +20px/-2px vs the game tuning: the bg plane renders
+* 20px below / 2px right of the fg coordinate space (the game tuning
+* registers bg to the SPRITES; fg constants were chosen independently).
+* The title logo is the one place fg must overlay bg exactly (the flashing
+* face is fg over the bg logo), so the bg shifts on menu screens. Values
+* eye-tuned on hardware timing via the (removed) A+dpad title tuner.
+    .equ    VBIAS_TITLE,    (FGV_TITLE+12+8)&511
+    .equ    BGH_TITLE,      -2                  | plane B hscroll on menus
 
 * HUD panel (window plane, screen columns 34-39, 6 cells wide)
     .equ    PANEL_COL,      34
@@ -460,7 +463,6 @@ md_vblank:
     bsr     md_logo_flash                       | title logo face colour cycle
     bsr     md_check_konami                     | title Konami code -> "modo cheteiro" egg
     bsr     md_check_startmenu                  | attract Start -> GAME START/OPTIONS
-    bsr     md_check_nudge                      | title A+dpad: bg registration tuner
     .ifdef __sega32x__
     moveq   #0,d0
     tst.b   (md_egg_state)
@@ -477,17 +479,15 @@ md_vblank:
 * the core's scroll counter increases; on MD that means INCREASING vscroll.
     move.w  (md_vbias),d0
     add.w   (md_scroll_shadow),d0
-    tst.b   (md_menu)                           | title tuning nudge (A+dpad)
-    beq.b   0f
-    add.w   (md_bg_vadj),d0
-0:  andi.w  #0x1FF,d0
+    andi.w  #0x1FF,d0
     VDP_W_VSRAM 2
     move.w  d0,(VDP_DATA)
-* plane B hscroll: 0 in action; the title tuning nudge on menu screens
+* plane B hscroll: 0 in action; BGH_TITLE on menu screens (registers the
+* bg logo with the fg face overlay - see the VBIAS_TITLE comment)
     moveq   #0,d0
     tst.b   (md_menu)
     beq.b   0f
-    move.w  (md_bg_hadj),d0
+    moveq   #BGH_TITLE,d0
 0:  VDP_W_VRAM (VRAM_HSCROLL+2)
     move.w  d0,(VDP_DATA)
 * plane A vscroll (window position per mode)
@@ -777,38 +777,6 @@ md_redraw_all:
     .equ    OPT_ITEMS,  3
     .equ    OPT_ROW0,   21                      | options: first item (srow)
     .equ    SM_ROW0,    19                      | start menu: first line (srow)
-
-* TEMPORARY registration tuner: on the title, holding A and tapping the dpad
-* nudges the bg plane 1px per tap (menu screens only), so the flashing-face
-* overlay can be aligned by eye against the bg logo. The tuned values get
-* baked into VBIAS_TITLE / the title hscroll and this goes away.
-md_check_nudge:
-    cmpi.b  #1,(md_mode)
-    bne.b   8f
-    tst.b   (md_opt_state)
-    bne.b   8f
-    tst.b   (md_egg_state)
-    bne.b   8f
-    move.b  (md_pad1),d0
-    btst    #6,d0                               | A held?
-    beq.b   8f
-    move.b  (md_nudge_prev),d1
-    not.b   d1
-    and.b   d0,d1                               | newly pressed
-    btst    #0,d1                               | Up: bg 1px up
-    beq.b   1f
-    addq.w  #1,(md_bg_vadj)
-1:  btst    #1,d1                               | Down: bg 1px down
-    beq.b   2f
-    subq.w  #1,(md_bg_vadj)
-2:  btst    #2,d1                               | Left: bg 1px left
-    beq.b   3f
-    subq.w  #1,(md_bg_hadj)
-3:  btst    #3,d1                               | Right: bg 1px right
-    beq.b   8f
-    addq.w  #1,(md_bg_hadj)
-8:  move.b  (md_pad1),(md_nudge_prev)
-    rts
 
 * Start newly pressed on an attract screen -> open the start menu
 md_check_startmenu:
@@ -1821,15 +1789,9 @@ md_opt_cprev:
 	ds.b	1	| pad state for the Start-opens-menu edge
 md_opt_cursor:
 	ds.b	1	| selected line
-md_nudge_prev:
-	ds.b	1	| pad state for the registration tuner (edge detect)
 	.even
 md_hold_timer:
 	ds.w	1	| hold safety net (frames until forced reveal)
-md_bg_vadj:
-	ds.w	1	| tuner: extra bg vscroll on menu screens (signed)
-md_bg_hadj:
-	ds.w	1	| tuner: bg hscroll on menu screens (signed)
 md_hud_want:
 	ds.w	HUD_CELLS	| wanted cell attrs (0 = empty)
 md_hud_curr:
