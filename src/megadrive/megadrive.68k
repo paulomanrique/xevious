@@ -455,7 +455,7 @@ md_vblank:
                                                 | must land early in vblank
     bsr     md_logo_flash                       | title logo face colour cycle
     bsr     md_check_konami                     | title Konami code -> "modo cheteiro" egg
-    bsr     md_check_options                    | title C button -> options screen
+    bsr     md_check_startmenu                  | attract Start -> GAME START/OPTIONS
     .ifdef __sega32x__
     moveq   #0,d0
     tst.b   (md_egg_state)
@@ -744,22 +744,29 @@ md_redraw_all:
     rts
 
 * ===========================================================================
-* Options screen. C on the title opens it; the core is frozen (tick skipped)
-* while it is up. Up/Down move the cursor, Left/Right change the level,
-* Start or C closes it. Levels apply immediately (session only, RAM):
+* Start menu + options screen. The attract flashes "PUSH START" (core, free
+* play); Start on any attract screen (title, demo, hi-scores) freezes the
+* core and overlays a small menu under the logo:
+*     GAME START      begin a game (with the usual blanked transition)
+*     OPTIONS         the options screen
+* Up/Down choose, Start confirms, B/C cancels back to the frozen screen.
+* The options screen (states 1-3) lists, Left/Right changing the level
+* (session only, RAM):
 *   SHOT   NORMAL / RAPID / CHETEIRO   (opt_fire)
 *   SPEED  NORMAL / FAST / CHETEIRO    (opt_ship_speed)
 *   SHIELD OFF / ON                    (invincible_flag)
-* The menu is drawn with the core's own display_string/fg pipeline over the
-* title backdrop (fg text cleared first); on exit the attract thread is
-* pointed back at the title stage, which redraws the screen from scratch.
+* It is drawn with the core's own display_string/fg pipeline (fg cleared
+* first); leaving it points the attract thread back at the title stage,
+* which redraws the whole screen from scratch.
 * ===========================================================================
     .equ    OPT_ITEMS,  3
-    .equ    OPT_ROW0,   15                      | arcade screen row of item 0
+    .equ    OPT_ROW0,   21                      | options: first item (srow)
+    .equ    SM_ROW0,    19                      | start menu: first line (srow)
 
-* C newly pressed on a settled title -> open
-md_check_options:
+* Start newly pressed on an attract screen -> open the start menu
+md_check_startmenu:
     move.b  (md_pad1),d0
+    or.b    (md_pad2),d0
     move.b  (md_opt_cprev),d1
     move.b  d0,(md_opt_cprev)
     not.b   d1
@@ -768,23 +775,28 @@ md_check_options:
     bne.b   9f
     tst.b   (md_egg_state)
     bne.b   9f
-    cmpi.b  #1,(md_mode)
+    tst.b   (is_real_game)                      | in-game Start = pause
     bne.b   9f
     tst.b   (md_boot_done)                      | not while blanked
     beq.b   9f
-    btst    #5,d1                               | C button
+    btst    #7,d1                               | Start button
     beq.b   9f
-    move.b  #1,(md_opt_state)
+    move.b  #4,(md_opt_state)
 9:  rts
 
 * per-frame handler (md_vblank jumps here while md_opt_state != 0)
 md_options_frame:
     move.b  (md_opt_state),d0
     subq.b  #1,d0
-    beq     md_opt_enter                        | state 1: build the screen
+    beq     md_opt_enter                        | state 1: build the options
     subq.b  #1,d0
-    bne     md_opt_exit                         | state 3: back to the title
-* state 2: navigation
+    beq     md_opt_run                          | state 2: options navigation
+    subq.b  #1,d0
+    beq     md_opt_exit                         | state 3: back to the title
+    subq.b  #1,d0
+    beq     md_sm_enter                         | state 4: build the start menu
+    bra     md_sm_run                           | state 5: start-menu navigation
+md_opt_run:
     move.b  (md_pad1),d0
     move.b  (md_opt_prev),d1
     move.b  d0,(md_opt_prev)
@@ -842,6 +854,7 @@ mo_nav:
     bra     md_opt_done
 
 md_opt_enter:
+    clr.b   (md_opt_cursor)
 * hide the sprites: zero only the SAT-shadow Ys (like the egg) and flush
     lea     md_sat_shadow,a0
     move.w  #80-1,d7
@@ -852,7 +865,7 @@ md_opt_enter:
     move.w  #VRAM_SAT,d1
     move.w  #320,d2
     bsr     md_dma
-* wipe the title's fg text, then draw the menu over the logo backdrop
+* wipe the fg text, then draw the menu over the (frozen) backdrop
     jsr     clear_fg_to_transparent
     bsr     md_opt_draw_static
     bsr     md_opt_draw_items
@@ -871,23 +884,162 @@ md_opt_done:
     movem.l (a7)+,d0-d7/a0-a6
     rte
 
+* --- start menu: GAME START / OPTIONS, overlaid under the logo -------------
+md_sm_enter:
+    clr.b   (md_opt_cursor)
+    bsr     md_sm_draw
+    move.b  (md_pad1),(md_opt_prev)
+    move.b  #5,(md_opt_state)
+    bra     md_opt_done
+
+md_sm_run:
+    move.b  (md_pad1),d0
+    move.b  (md_opt_prev),d1
+    move.b  d0,(md_opt_prev)
+    not.b   d1
+    and.b   d0,d1                               | newly pressed buttons
+    beq     md_opt_done
+    btst    #7,d1                               | Start: confirm
+    bne.b   sm_confirm
+    move.b  d1,d2
+    andi.b  #0x30,d2                            | B or C: cancel
+    bne.b   sm_cancel
+    andi.b  #0x03,d1                            | Up/Down: toggle line
+    beq     md_opt_done
+    eori.b  #1,(md_opt_cursor)
+    bsr     md_sm_draw
+    bra     md_opt_done
+sm_cancel:
+    bsr     md_sm_erase
+    clr.b   (md_opt_state)                      | resume the frozen screen
+    bra     md_opt_done
+sm_confirm:
+    tst.b   (md_opt_cursor)
+    beq.b   sm_game_start
+    move.b  #1,(md_opt_state)                   | OPTIONS (its enter clears fg)
+    bra     md_opt_done
+sm_game_start:
+    bsr     md_sm_erase
+* begin a game exactly like a free-play Start: credit + start flag; blank
+* the display so the coined-up transition runs blind (as usual)
+    move.b  #1,(num_credits)
+    move.b  #1,(start_pressed)
+    clr.b   (two_player_game)
+    move.w  #VDPR01_OFF,(VDP_CTRL)
+    clr.b   (md_boot_done)
+    st      (md_hold_start)
+    move.w  #900,(md_hold_timer)
+    clr.b   (md_opt_state)                      | unfreeze: the core sees the start
+    bra     md_opt_done
+
+* the two overlay lines (10 chars + cursor cell), drawn without clearing fg
+md_sm_draw:
+    moveq   #0,d6                               | line 0/1
+sm_dl:
+    moveq   #0,d5
+    move.b  d6,d5
+    add.b   d5,d5
+    addi.b  #SM_ROW0,d5                         | arcade screen row
+* cursor cell
+    move.w  #0x1300,d0
+    move.b  d5,d0
+    moveq   #CH_SPACE,d1
+    move.b  (md_opt_cursor),d3
+    cmp.b   d6,d3
+    bne.b   1f
+    moveq   #CH_SHIP,d1
+1:  moveq   #1,d7
+    moveq   #BANK_FG_VIDEORAM,d2
+    movem.l d5-d6,-(a7)
+    jsr     display_char_B_times
+    movem.l (a7)+,d5-d6
+    move.w  #0x1300,d0
+    move.b  d5,d0
+    moveq   #0x2A,d1                            | ship-icon colour
+    moveq   #1,d7
+    moveq   #BANK_FG_COLORRAM,d2
+    movem.l d5-d6,-(a7)
+    jsr     display_char_B_times
+    movem.l (a7)+,d5-d6
+* text
+    move.w  #0x1100,d0
+    move.b  d5,d0
+    moveq   #0,d3
+    move.b  d6,d3
+    mulu    #10,d3
+    lea     sm_strings(pc),a0
+    lea     (a0,d3.w),a0
+    moveq   #10,d7
+    moveq   #BANK_FG_VIDEORAM,d2
+    movem.l d5-d6,-(a7)
+    jsr     display_string
+    movem.l (a7)+,d5-d6
+* colour: selected yellow, other white
+    move.w  #0x1100,d0
+    move.b  d5,d0
+    moveq   #0x37,d1                            | white
+    move.b  (md_opt_cursor),d3
+    cmp.b   d6,d3
+    bne.b   2f
+    moveq   #0x1B,d1                            | yellow
+2:  moveq   #10,d7
+    moveq   #BANK_FG_COLORRAM,d2
+    movem.l d5-d6,-(a7)
+    jsr     display_char_B_times
+    movem.l (a7)+,d5-d6
+    addq.w  #1,d6
+    cmpi.w  #2,d6
+    blt     sm_dl
+    rts
+
+* wipe both overlay lines (cursor + text)
+md_sm_erase:
+    moveq   #0,d6
+sm_el:
+    moveq   #0,d5
+    move.b  d6,d5
+    add.b   d5,d5
+    addi.b  #SM_ROW0,d5
+    move.w  #0x1300,d0
+    move.b  d5,d0
+    moveq   #CH_SPACE,d1
+    moveq   #13,d7                              | cursor + gap + 10 chars
+    moveq   #BANK_FG_VIDEORAM,d2
+    movem.l d5-d6,-(a7)
+    jsr     display_char_B_times
+    movem.l (a7)+,d5-d6
+    addq.w  #1,d6
+    cmpi.w  #2,d6
+    blt     sm_el
+    rts
+
+sm_strings:
+    .byte 0x10,0x0A,0x16,0x0E,0x24,0x1C,0x1D,0x0A,0x1B,0x1D                | "GAME START"
+    .byte 0x18,0x19,0x1D,0x12,0x18,0x17,0x1C,0x24,0x24,0x24                | "OPTIONS"
+    .align 2
+
 * header + exit hint (drawn once)
 md_opt_draw_static:
     lea     mo_str_title(pc),a0
-    move.w  #0x100C,d0                          | "OPTIONS" centered, srow 12
-    moveq   #7,d7
+    move.w  #0x1012,d0                          | "OPTIONS" centered, srow 18
+    moveq   #7,d7                               | (just under the logo)
     moveq   #BANK_FG_VIDEORAM,d2
     jsr     display_string
-    move.w  #0x100C,d0
+    move.w  #0x1012,d0
     moveq   #7,d7
     moveq   #BANK_FG_COLORRAM,d2
     moveq   #0x1A,d1                            | red
     jsr     display_char_B_times
     lea     mo_str_hint(pc),a0
-    move.w  #0x1517,d0                          | "PUSH START TO EXIT", srow 23
+    move.w  #0x151C,d0                          | "PUSH START TO EXIT", srow 28
     moveq   #18,d7
     moveq   #BANK_FG_VIDEORAM,d2
     jsr     display_string
+    move.w  #0x151C,d0
+    moveq   #18,d7
+    moveq   #BANK_FG_COLORRAM,d2
+    moveq   #0x37,d1                            | white
+    jsr     display_char_B_times
     rts
 
 * redraw the option lines: cursor ship, 8-char label, 8-char value
@@ -956,10 +1108,10 @@ moi_line:
     movem.l d5-d6,-(a7)
     jsr     display_string
     movem.l (a7)+,d5-d6
-* line colour: selected = yellow, others = white (default attr 0)
+* line colour: selected = yellow, others = white
     move.w  #0x1400,d0
     move.b  d5,d0
-    moveq   #0,d1
+    moveq   #0x37,d1                            | white
     move.b  (md_opt_cursor),d3
     cmp.b   d6,d3
     bne.b   2f
@@ -1253,40 +1405,20 @@ md_panel_putg:
 
 * per-frame arcade-HUD driver. Called FIRST in the vblank handler so the VDP
 * writes land while the beam is still far from the score strip (rows 0-1).
-* blank-screen hold. From reset, and again between Start and the game screen
-* being ready, the display is kept OFF so the arcade's raw transition screens
-* (boot attract snap, coined-up/copyright flashes) never show - the player
-* sees black instead. Blanking happens on the Start press itself: reacting
-* to the core (mode flip) would be a frame late and flash the first
-* transition screen. Reveal on a settled title screen, or on a running game:
-* scenario drawn, scrolling enabled and md_menu clear (the game vscroll is
-* latched; the VSRAM flush later this vblank writes it before the first
-* visible frame). A 15s timer is a safety net so the screen can never stay
-* black. On the 32X the same flag empties the SH-2 sprite/HUD lists, and the
-* blanked MD layer shows through the framebuffer as black.
+* blank-screen hold. From reset, and again between a game/demo start and the
+* action screen being ready, the display is kept OFF so the arcade's raw
+* transition screens (boot attract snap, coined-up/copyright flashes, demo
+* assembly) never show - the player sees black instead. Blanking is engaged
+* by enter_game_mode (title exit) and by the start menu's GAME START.
+* Reveal on a settled title screen, or on a running action screen: scenario
+* drawn, scrolling enabled, md_menu clear (the vscroll is latched; the VSRAM
+* flush later this vblank writes it before the first visible frame) AND the
+* core really in a game or attract stage - at reset the pre-init frames also
+* have scroll enabled, and revealing there shows the arcade boot snap.
+* A 15s timer is a safety net so the screen can never stay black. On the 32X
+* the same flag empties the SH-2 sprite/HUD lists, and the blanked MD layer
+* shows through the framebuffer as black.
 md_display_hold:
-* Start newly pressed outside a real game (title/demo/hi-scores): a game is
-* about to be set up (console build = free play) - blank now
-    move.b  (md_pad1),d0
-    or.b    (md_pad2),d0
-    move.b  d0,d1
-    move.b  (md_hold_sprev),d2
-    move.b  d0,(md_hold_sprev)
-    not.b   d2
-    and.b   d2,d1                               | newly pressed buttons
-    btst    #7,d1                               | Start?
-    beq.b   mdh_check
-    tst.b   (is_real_game)                      | in-game Start = pause
-    bne.b   mdh_check
-    tst.b   (md_egg_state)                      | egg handles Start itself
-    bne.b   mdh_check
-    tst.b   (md_opt_state)                      | options exit, not a game start
-    bne.b   mdh_check
-    move.w  #VDPR01_OFF,(VDP_CTRL)
-    clr.b   (md_boot_done)
-    st      (md_hold_start)                     | game-start hold: only the
-    move.w  #900,(md_hold_timer)                | game-ready path may reveal
-mdh_check:
     tst.b   (md_boot_done)
     bne.b   mdh_done
     subq.w  #1,(md_hold_timer)                  | safety net
@@ -1298,9 +1430,13 @@ mdh_check:
     tst.b   (md_menu)                           | title settled (vscroll applied)
     bne.b   mdh_reveal
 1:  tst.b   (scroll_disabled)                   | action screen ready + scrolling
-    bne.b   mdh_done                            | (real game or the attract demo)
+    bne.b   mdh_done
     tst.b   (md_menu)                           | game vscroll latched
     bne.b   mdh_done
+    tst.b   (is_real_game)                      | a real game...
+    bne.b   mdh_reveal
+    tst.w   (attract_mode_stage)                | ...or a running attract stage
+    beq.b   mdh_done                            | (0 = still booting: stay dark)
 mdh_reveal:
     move.w  #VDPR01_ON,(VDP_CTRL)
     st      (md_boot_done)
@@ -1321,7 +1457,9 @@ md_logo_flash:
     bne.b   9f
     lea     fg_colorram,a0
     moveq   #0,d0
-    move.b  (0x15*64+0x0B,a0),d0                | first face cell attr
+* first face cell: drawn at screen (0x15,0x0B) packed as (31-col)<<8|row;
+* calc_screen_addr maps that to fg offset ((MSB+2)&31)*64 + row+4
+    move.b  (23*64+15,a0),d0                    | first face cell attr
     moveq   #0,d1                               | attr -> colour code:
     move.b  d0,d1                               |  bits[5:2] -> code[3:0]
     lsr.w   #2,d1                               |  bits[1:0] -> code[5:4]
@@ -1628,16 +1766,14 @@ md_boot_done:
 	ds.b	1	| display revealed (not held blank)
 md_hold_start:
 	ds.b	1	| hold is a game-start hold: only game-ready reveals
-md_hold_sprev:
-	ds.b	1	| previous Start-button state (edge detect)
 md_opt_state:
-	ds.b	1	| options screen: 0 off / 1 enter / 2 run / 3 exit
+	ds.b	1	| 0 off / 1-3 options enter-run-exit / 4-5 start menu
 md_opt_prev:
-	ds.b	1	| pad state inside the options screen (edge detect)
+	ds.b	1	| pad state inside the menus (edge detect)
 md_opt_cprev:
-	ds.b	1	| pad state for the C-opens-options edge
+	ds.b	1	| pad state for the Start-opens-menu edge
 md_opt_cursor:
-	ds.b	1	| selected option 0..2
+	ds.b	1	| selected line
 	.even
 md_hold_timer:
 	ds.w	1	| hold safety net (frames until forced reveal)

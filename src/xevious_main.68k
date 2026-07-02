@@ -869,9 +869,6 @@ display_game_over_player_1_2: | $086A
     jra       display_string
         
 display_insert_coin_flashing: | $0881
-	.ifne	OPT_FREE_PLAY
-	rts				| free play: no "INSERT COIN"
-	.endif
     move.b    (countup_timer_1),d0
     move.b    d0,d1                             | copy
     and.b     #0x0f,d0                          | timer expired?
@@ -879,6 +876,13 @@ display_insert_coin_flashing: | $0881
     lsr.b     #4,d1
     and.b     #1,d1                             | timer to wipe msg?
     jeq     wipe_insert_coin                  | yes, go
+	.ifne	OPT_FREE_PLAY
+    move.w    #0x111C,d0                        | console: flash "PUSH START"
+    lea       strPUSH_START,a0
+    moveq     #10,d7                            | string length
+    move.w    #BANK_FG_VIDEORAM,d2
+    jra       display_string
+	.endif
 	tst.b	is_super_xevious
 	jne	0f
     move.w    #0x121C,d0                        | offset
@@ -893,6 +897,11 @@ display_insert_coin_flashing: | $0881
 9:  rts
 
 wipe_insert_coin: | $089E
+	.ifne	OPT_FREE_PLAY
+    move.w    #0x111C,d0                        | console: wipe "PUSH START"
+    moveq     #10,d7                            | string length
+	jra	2f
+	.endif
 	tst.b	is_super_xevious
 	jne	0f
     move.w    #0x121C,d0                        | offset
@@ -901,6 +910,7 @@ wipe_insert_coin: | $089E
     move.w    #0x1215,d0                        | offset
 1:
     moveq     #11,d7                            | string length
+2:
     move.w    #BANK_FG_VIDEORAM,d2
     moveq     #0x24,d1                          | tile
     jra       display_char_B_times
@@ -1158,6 +1168,8 @@ strGAME_OVER: | $0B97
 strPUSH_START_BUTTON:                           | "PUSH START BUTTON"
     .byte 0x19, 0x1E, 0x1C, 0x11, 0x24, 0x1C, 0x1D, 0xA, 0x1B, 0x1D, 0x24, 0xB, 0x1E, 0x1D, 0x1D, 0x18
     .byte 0x17
+strPUSH_START:                                  | "PUSH START" (console prompt)
+    .byte 0x19, 0x1E, 0x1C, 0x11, 0x24, 0x1C, 0x1D, 0xA, 0x1B, 0x1D
     
     .align 4
 one_only_one_or_two_str_tbl:
