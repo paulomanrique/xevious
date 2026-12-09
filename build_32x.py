@@ -22,7 +22,7 @@ import os
 import subprocess
 import sys
 
-VERSION = "alpha-0.03"
+VERSION = "alpha-0.04"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEBUG = "debug" in sys.argv[1:]
