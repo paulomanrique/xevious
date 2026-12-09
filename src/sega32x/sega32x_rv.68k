@@ -1,0 +1,153 @@
+*
+* Sega 32X - cartridge accesses that need RV=1 (68000 side)
+*
+* With the 32X adapter enabled (ADEN=1) and RV=0, the cartridge is visible to
+* the 68000 only through the $880000-$8FFFFF / $900000-$9FFFFF windows; the
+* $000100-$3FFFFF range (the plain Mega Drive ROM map, and the SRAM at
+* $200000) is unmapped. Setting RV=1 ($A15107 bit 0) brings the plain map back
+* and removes the $88xxxx window, so the code that sets RV=1 cannot be running
+* from the cartridge (32X hardware manual, "ROM Access when using the 32X").
+*
+* Two things in this port need the plain map:
+*   - VDP DMA with a cartridge-ROM source (ROM-to-VRAM DMA needs RV=1);
+*   - the battery SRAM at $200001 (high scores), and its $A130F1 control.
+*
+* The helpers below are position-independent; md_rv_install copies them into
+* 68000 work RAM at boot and the ROM-side entry points jump there. Each one
+* masks all interrupts while RV=1 (Sega Technical Bulletin #9: the exception
+* vectors route through the $880200 jump table, which RV=1 unmaps). While RV=1
+* any SH-2 access to the cartridge waits until RV returns to 0.
+*
+
+    .include "vdpregs.inc"
+
+    .equ    MARS_RV_REG,    0xA15107            | bit 0 = RV
+    .equ    SRAM_CTRL,      0xA130F1            | bit0: SRAM on, bit1: write-protect
+    .equ    MARS_ROM_WIN,   0x880000            | 68000 view of cart offset 0
+    .equ    HS_SRAM_BYTES,  4+1+0x50            | signature + checksum + table
+
+    .global md_rv_install
+    .global md_rv_dma_rom
+    .global md_rv_sram_load
+    .global md_rv_sram_store
+    .global hs_sram_img
+
+    .text
+
+* copy the helper block into work RAM (call once, after the RAM clear)
+md_rv_install:
+    movem.l d7/a0-a1,-(a7)
+    lea     rv_blob_start,a0
+    lea     md_rv_ram,a1
+    move.w  #(rv_blob_end-rv_blob_start)/2-1,d7
+1:  move.w  (a0)+,(a1)+
+    dbf     d7,1b
+    movem.l (a7)+,d7/a0-a1
+    rts
+
+* DMA d2.w words from cartridge ROM address d0.l (68000 view, $88xxxx) to
+* VRAM address d1.w - same contract as md_dma, for ROM sources on the 32X
+md_rv_dma_rom:
+    subi.l  #MARS_ROM_WIN,d0                    | -> plain-map (RV=1) address
+    jmp     (md_rv_ram+(rvb_dma-rv_blob_start))
+
+* SRAM -> hs_sram_img (odd bytes, same layout as the SRAM itself)
+md_rv_sram_load:
+    jmp     (md_rv_ram+(rvb_sram_load-rv_blob_start))
+
+* hs_sram_img -> SRAM
+md_rv_sram_store:
+    jmp     (md_rv_ram+(rvb_sram_store-rv_blob_start))
+
+*** position-independent block, executed from work RAM ***
+    .align 2
+rv_blob_start:
+
+rvb_dma:
+    move.l  d3,-(a7)
+    move.w  sr,-(a7)
+    move.w  #0x2700,sr
+    bset    #0,(MARS_RV_REG)                    | RV=1: ROM back at $000000
+    move.w  #0x9300,d3                          | length
+    move.b  d2,d3
+    move.w  d3,(VDP_CTRL)
+    lsr.w   #8,d2
+    move.w  #0x9400,d3
+    move.b  d2,d3
+    move.w  d3,(VDP_CTRL)
+    lsr.l   #1,d0                               | source (word address)
+    move.w  #0x9500,d3
+    move.b  d0,d3
+    move.w  d3,(VDP_CTRL)
+    lsr.l   #8,d0
+    move.w  #0x9600,d3
+    move.b  d0,d3
+    move.w  d3,(VDP_CTRL)
+    lsr.l   #8,d0
+    andi.w  #0x7F,d0
+    move.w  #0x9700,d3
+    or.w    d0,d3
+    move.w  d3,(VDP_CTRL)
+    move.w  d1,d3                               | destination, CD5 = DMA
+    andi.w  #0x3FFF,d3
+    ori.w   #0x4000,d3
+    move.w  d3,(VDP_CTRL)
+    move.w  d1,d3
+    rol.w   #2,d3
+    andi.w  #3,d3
+    ori.w   #0x80,d3
+    move.w  d3,(rv_dma_low)
+    move.w  (rv_dma_low),(VDP_CTRL)             | trigger from RAM; 68000 halts until the DMA ends
+    bclr    #0,(MARS_RV_REG)                    | RV=0
+    move.w  (a7)+,sr
+    move.l  (a7)+,d3
+    rts
+
+rvb_sram_load:
+    movem.l d7/a0-a1,-(a7)
+    move.w  sr,-(a7)
+    move.w  #0x2700,sr
+    bset    #0,(MARS_RV_REG)
+    move.b  #1,(SRAM_CTRL)                      | SRAM on, writable
+    lea     (SRAM_BASE),a0
+    lea     (hs_sram_img+1),a1
+    move.w  #HS_SRAM_BYTES-1,d7
+1:  move.b  (a0),(a1)
+    addq.l  #2,a0
+    addq.l  #2,a1
+    dbf     d7,1b
+    move.b  #2,(SRAM_CTRL)                      | SRAM off, write-protected
+    bclr    #0,(MARS_RV_REG)
+    move.w  (a7)+,sr
+    movem.l (a7)+,d7/a0-a1
+    rts
+
+rvb_sram_store:
+    movem.l d7/a0-a1,-(a7)
+    move.w  sr,-(a7)
+    move.w  #0x2700,sr
+    bset    #0,(MARS_RV_REG)
+    move.b  #1,(SRAM_CTRL)
+    lea     (hs_sram_img+1),a0
+    lea     (SRAM_BASE),a1
+    move.w  #HS_SRAM_BYTES-1,d7
+1:  move.b  (a0),(a1)
+    addq.l  #2,a0
+    addq.l  #2,a1
+    dbf     d7,1b
+    move.b  #2,(SRAM_CTRL)
+    bclr    #0,(MARS_RV_REG)
+    move.w  (a7)+,sr
+    movem.l (a7)+,d7/a0-a1
+    rts
+
+    .align 2
+rv_blob_end:
+
+    .bss
+    .align 2
+md_rv_ram:          ds.b    rv_blob_end-rv_blob_start
+hs_sram_img:        ds.b    HS_SRAM_BYTES*2     | SRAM image, odd bytes used
+    .align 2
+rv_dma_low:         ds.w    1                   | DMA trigger low word
+    .align 2

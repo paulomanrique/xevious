@@ -6,7 +6,7 @@ __DYNAMIC  =  0;
  * The memory map look like this:
  * +--------------------
  * MARS HEADER
- * +--------------------+ <- 0x000003F0
+ * +--------------------+ <- 0x008803F0 (cart offset 0x3F0, RV=0 window)
  * | .text              |
  * |        _etext      |
  * |        ctor list   | the ctor and dtor lists are for
@@ -32,7 +32,7 @@ __DYNAMIC  =  0;
 
 MEMORY
 {
-    rom (rx) : ORIGIN = 0x00000000, LENGTH = 0x00400000
+    rom (rx) : ORIGIN = 0x00880000, LENGTH = 0x00080000   /* fixed 512KB cart window (RV=0) */
     ram (wx) : ORIGIN = 0x00FF0000, LENGTH = 0x00010000
 }
 
@@ -45,7 +45,7 @@ PROVIDE (__stack = 16M);
 
 SECTIONS
 {
-  .text 0x000003F0 :
+  .text 0x008803F0 :
   {
     *(.text .text.*)
     . = ALIGN(0x4);

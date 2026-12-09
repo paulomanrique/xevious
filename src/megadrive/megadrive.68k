@@ -679,7 +679,11 @@ md_egg_enter:
     move.l  #gfx_egg_tiles,d0                  | egg tiles -> sprite pool VRAM
     move.w  #GFX_POOL_BASE_TILE*32,d1
     move.w  #GFX_EGG_NTILES*16,d2
+    .ifdef __sega32x__
+    jsr     md_rv_dma_rom                      | ROM source: needs RV=1 (sega32x_rv)
+    .else
     bsr     md_dma
+    .endif
     VDP_W_VRAM VRAM_PLANE_B                     | egg nametable -> plane B
     lea     gfx_egg_nt,a0
     move.w  #64*28-1,d7
@@ -2732,7 +2736,12 @@ osd_read_start:
 * so a corrupt/blank SRAM leaves the core's just-initialised defaults intact
 osd_read_high_scores:
     movem.l d0-d3/d7/a0-a3,-(a7)
+    .ifdef __sega32x__
+    jsr     md_rv_sram_load                     | SRAM -> hs_sram_img (needs RV=1)
+    lea     (hs_sram_img+1),a2                  | same odd-byte layout as the SRAM
+    .else
     lea     (SRAM_BASE),a2                      | 0x200001
+    .endif
 * check signature
     lea     hs_signature(pc),a3
     moveq   #4-1,d7
@@ -2780,7 +2789,11 @@ hs_no_save:
     rts
 hs_do_save:
     movem.l d0-d2/d7/a0-a2,-(a7)
+    .ifdef __sega32x__
+    lea     (hs_sram_img+1),a2                  | build the image, then store it
+    .else
     lea     (SRAM_BASE),a2
+    .endif
 * signature
     lea     hs_signature(pc),a1
     moveq   #4-1,d7
@@ -2799,6 +2812,9 @@ hs_do_save:
     adda.l  #2,a2
     dbf     d7,2b
     move.b  d1,(a1)                             | store checksum
+    .ifdef __sega32x__
+    jsr     md_rv_sram_store                    | hs_sram_img -> SRAM (needs RV=1)
+    .endif
     movem.l (a7)+,d0-d2/d7/a0-a2
     rts
 

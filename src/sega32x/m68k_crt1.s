@@ -82,20 +82,29 @@
 * mode, and the ROM checksum checked. If any error is detected, the
 * carry is set, otherwise it is cleared. The 68000 main code is now
 * entered.
+*
+* The four entries below are 6-byte jmp (abs).l slots at 0x800/0x806/0x80C/
+* 0x812 (the jump table at 0x200 targets them). They are emitted as raw
+* opcodes: a plain 'jmp label' to a label in this section is relaxed by gas
+* to a 4-byte PC-relative jmp, which shifts every slot after the first.
 
-        jmp     __start+0x00880000 /*+0x3F0*/
+        .word   0x4EF9                  /* jmp (__start).l - fixed 6-byte slot */
+        .long   __start
 
 * 68000 General exception handler at 0x806
 
-        jmp     __except+0x00880000 /*+0x3F0*/
+        .word   0x4EF9                  /* jmp (__except).l - fixed 6-byte slot */
+        .long   __except
 
 * 68000 Level 4 interrupt handler at 0x80C - HBlank IRQ
 
-        jmp     __hblank+0x00880000 /*+0x3F0*/
+        .word   0x4EF9                  /* jmp (__hblank).l - fixed 6-byte slot */
+        .long   __hblank
 
 * 68000 Level 6 interrupt handler at 0x812 - VBlank IRQ
 
-        jmp     __vblank+0x00880000 /*+0x3F0*/
+        .word   0x4EF9                  /* jmp (__vblank).l - fixed 6-byte slot */
+        .long   __vblank
 
 __except:
         move.l  d0,-(sp)
@@ -128,10 +137,11 @@ __start:
 * Enable SH2 access to the MARS hardware and let the SH2s run, then hand off to
 * the Mega Drive init (startup.68k _start): it sets the Xevious VDP layout,
 * clears VRAM/CRAM/VSRAM, sets the stack, and jumps to md_main (the game).
-
-        move.b  #1,0xA15107             /* set RV */
-        move.b  #2,0xA130F1             /* SRAM disabled, write protected */
-        move.b  #0,0xA15107             /* clear RV */
+*
+* This whole program is linked at $8803F0 and runs from the $880000 cartridge
+* window. Never set RV here: RV=1 unmaps that window, so the next instruction
+* fetch would read open bus. Accesses that need RV=1 (ROM-source VDP DMA,
+* SRAM and $A130F1) run from work RAM - see sega32x_rv.68k.
 
         move.w  0xA15100,d0
         or.w    #0x8000,d0
