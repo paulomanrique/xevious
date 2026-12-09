@@ -7,7 +7,8 @@ One .32x ROM holds two programs:
   the 32X security blob in src/sega32x/m68k_crt1.s, whose shim hands off to the
   MD init (startup.68k) -> md_main -> the game. Sound is stubbed (Phase 1);
   sprites still use the MD VDP (moved to the 32X framebuffer in Phase 2).
-  Linked low (ROM 0x3F0) and run from the 0x000000 window, exactly like the MD.
+  Linked at 0x8803F0 and run from the 32X's fixed $880000 cartridge window
+  (with ADEN=1 and RV=0 the low 0x000100-0x3FFFFF map is not there).
 
 * SH-2 (32X side): boot.s (which incbins the two 68000 binaries) + the master
   m_main / slave. Phase 1 keeps the framebuffer OFF so the MD video shows.
@@ -27,18 +28,25 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DEBUG = "debug" in sys.argv[1:]
 
 
+ON_WINDOWS = os.name == "nt"
+
+
 def wsl(cmd, capture=False):
-    return subprocess.run(["wsl.exe", "-e", "bash", "-lc", cmd],
-                          capture_output=capture, text=True)
+    """Run a bash command: through WSL on Windows, directly elsewhere."""
+    argv = (["wsl.exe", "-e", "bash", "-lc", cmd] if ON_WINDOWS
+            else ["bash", "-c", cmd])
+    return subprocess.run(argv, capture_output=capture, text=True)
 
 
-# project root as a WSL /mnt path
-PROJ = wsl('wslpath -a "%s"' % HERE, capture=True).stdout.strip()
+# project root as seen by bash (a WSL /mnt path on Windows)
+PROJ = (wsl('wslpath -a "%s"' % HERE, capture=True).stdout.strip()
+        if ON_WINDOWS else HERE)
 OBJ = PROJ + "/obj/32x"
 SEGA = PROJ + "/src/sega32x"
 
-# --- toolchain (sourced from ~/mars/mars.sh) ---
-ENV = "source ~/mars/mars.sh && "
+# --- toolchain: marsdev's mars.sh ($MARSDEV, ~/mars, or /opt/toolchains/mars) ---
+ENV = ('for m in "$MARSDEV" ~/mars /opt/toolchains/mars; do '
+       '[ -f "$m/mars.sh" ] && . "$m/mars.sh" && break; done && ')
 MDAS = "m68k-elf-as"
 MDLD = "m68k-elf-ld"
 SHAS = "sh-elf-as"
@@ -62,6 +70,7 @@ M68K_SOURCES = [
     ("src/xevious_sub.68k", "--defsym NO68020=1"),
     ("src/xevious_ram.68k", ""),
     ("src/map_rom.68k", ""),
+    ("src/sega32x/sega32x_rv.68k", ""),      # RV=1 helpers (ROM DMA, SRAM), run from RAM
 ]
 
 # SH-2 program: master renderer + slave + the framebuffer driver and sprite gfx
