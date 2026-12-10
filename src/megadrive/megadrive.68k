@@ -274,9 +274,14 @@ md_platform_init:
     cmpi.w  #HUD_CELLS,d7
     blt.b   10b
 
-* SAT shadow static fields: 2x2 size, link chain, hidden positions
-    lea     md_sat_shadow,a0
-    moveq   #0,d0
+* SAT shadow static fields: 2x2 size, link chain, hidden positions - in both
+* buffers (the sprite build fills the back one, the vblank shows the front one)
+    lea     md_sat_buf0,a0
+    move.l  a0,(md_sat_front)
+    lea     md_sat_buf1,a1
+    move.l  a1,(md_sat_back)
+    moveq   #2-1,d2
+7:  moveq   #0,d0
 8:  clr.w   (a0)+                               | Y = 0 (hidden)
     addq.w  #1,d0
     move.w  d0,d1
@@ -289,6 +294,8 @@ md_platform_init:
     move.w  #1,(a0)+                            | X = 1
     cmpi.w  #80,d0
     blt.b   8b
+    lea     md_sat_buf1,a0
+    dbf     d2,7b
 
 * sprite frame residency: empty
     bsr     md_spr_invalidate
@@ -392,8 +399,12 @@ md_boot_splash:
 * upload freshly requested sprite frames, then the sprite table (called at
 * vblank entry - see md_vblank)
 md_sprite_dma:
-    move.w  (md_q_count),d7
-    beq.b   sat_dma
+* Only the uploads of PUBLISHED builds go now: a build still in progress may
+* have re-used a slot that the published SAT shows, so its uploads wait until
+* that build is published (os_hide_done sets md_q_ready). Those pending
+* entries move to the front of the queue.
+    move.w  (md_q_ready),d7
+    beq.b   q_keep
     subq.w  #1,d7
     lea     md_q,a1
 q_loop:
@@ -408,9 +419,23 @@ q_loop:
     moveq   #64,d2
     bsr     md_dma
     dbf     d7,q_loop
-    clr.w   (md_q_count)
+q_keep:
+    move.w  (md_q_count),d7
+    sub.w   (md_q_ready),d7                     | pending (unpublished) entries
+    move.w  d7,(md_q_count)
+    beq.b   q_done
+    move.w  (md_q_ready),d0
+    beq.b   q_done                              | nothing uploaded: already in place
+    lsl.w   #2,d0
+    lea     md_q,a0
+    lea     (a0,d0.w),a1
+    subq.w  #1,d7
+1:  move.l  (a1)+,(a0)+
+    dbf     d7,1b
+q_done:
+    clr.w   (md_q_ready)
 sat_dma:
-    move.l  #md_sat_shadow,d0
+    move.l  (md_sat_front),d0
     move.w  #VRAM_SAT,d1
     move.w  #320,d2
     bra     md_dma
@@ -544,6 +569,7 @@ md_vblank:
 * per-scanline limit). The MD VRAM SAT stays cleared, so no MD sprites show.
 * (the HUD display list was already built by md_hud_frame at handler entry)
     clr.w   (md_q_count)                        | drop the VRAM-streaming queue
+    clr.w   (md_q_ready)
     tst.b   (md_boot_done)
     bne.b   0f
     clr.w   (md_dl_count)                       | display held: no sprites either
@@ -728,12 +754,12 @@ md_egg_enter:
     VDP_W_VSRAM 0                               | both planes' vscroll = 0
     move.w  #0,(VDP_DATA)
     move.w  #0,(VDP_DATA)
-    lea     md_sat_shadow,a0                   | hide sprites: zero only the Y of each
+    movea.l (md_sat_front),a0                  | hide sprites: zero only the Y of each
     move.w  #80-1,d7                           | entry, NOT the static size/link fields
 5:  clr.w   (a0)                               | (zeroing those breaks the SAT link
     lea     (8,a0),a0                          | chain -> every sprite vanishes in the
     dbf     d7,5b                              | next game)
-    move.l  #md_sat_shadow,d0
+    move.l  (md_sat_front),d0
     move.w  #VRAM_SAT,d1
     move.w  #320,d2
     bsr     md_dma
@@ -901,12 +927,12 @@ mo_nav:
 md_opt_enter:
     clr.b   (md_opt_cursor)
 * hide the sprites: zero only the SAT-shadow Ys (like the egg) and flush
-    lea     md_sat_shadow,a0
+    movea.l (md_sat_front),a0
     move.w  #80-1,d7
 1:  clr.w   (a0)
     lea     (8,a0),a0
     dbf     d7,1b
-    move.l  #md_sat_shadow,d0
+    move.l  (md_sat_front),d0
     move.w  #VRAM_SAT,d1
     move.w  #320,d2
     bsr     md_dma
@@ -1236,6 +1262,7 @@ md_spr_invalidate:
 3:  clr.w   (a0)+
     dbf     d7,3b
     clr.w   (md_q_count)
+    clr.w   (md_q_ready)
     movem.l (a7)+,d7/a0
     rts
 
@@ -2220,8 +2247,12 @@ osd_update_sprite_shadow:
 * pool used to starve at 16 while the 9 Andor-Genesis panels (= 36 hw sprites)
 * needed far more, dropping quadrants and flickering as the set varied per frame.
     lea     sprite_shadow_msb+63*2,a2           | hitbox shadow for obj 63 (per-object, descend)
-    lea     md_sat_shadow,a3                    | SAT write pointer: pack forward from entry 0
-    lea     md_sat_shadow+SPR_CAP*8,a4          | one past the last SAT entry (capacity cap)
+* Build into the BACK buffer and publish it only when complete (os_hide_done).
+* When the core runs long (the Andor Genesis) the vblank lands in the middle of
+* this build ~2 frames in 3; it used to DMA a half-written SAT - Andor panels
+* at old and new positions, frames mid-eviction - which is the "flicker" there.
+    movea.l (md_sat_back),a3                    | SAT write pointer: pack forward from entry 0
+    lea     (SPR_CAP*8,a3),a4                   | one past the last SAT entry (capacity cap)
     lea     (63*_OBJSIZE,a5),a5                 | caller passes obj 0; start at obj 63
     moveq   #64-1,d7
 obj_loop:
@@ -2318,6 +2349,14 @@ os_hide_rest:
     lea     (8,a3),a3
     bra.b   os_hide_rest
 os_hide_done:
+    * publish: swap front/back atomically with respect to the vblank
+    move.w  sr,-(a7)
+    move    #0x2700,sr
+    move.l  (md_sat_front),d0
+    move.l  (md_sat_back),(md_sat_front)
+    move.l  d0,(md_sat_back)
+    move.w  (md_q_count),(md_q_ready)           | its frame uploads go with it
+    move.w  (a7)+,sr
     movem.l (a7)+,d0-d7/a0-a6
     rts
 
@@ -2487,7 +2526,7 @@ osd_update_32_sprite_hw:
 *   flip     = SAT attr b11 (Hflip) -> bit0, b12 (Vflip) -> bit1
 md_build_dl:
     movem.l d0-d4/a0-a1,-(a7)
-    lea     md_sat_shadow,a0
+    movea.l (md_sat_front),a0
     lea     md_dl,a1
     moveq   #0,d3                               | entry count
     move.w  #SPR_CAP-1,d4                        | (move.w: SPR_CAP-1 may exceed moveq's 127)
@@ -2531,7 +2570,9 @@ spr_resolve_frame:
     * miss: need a free queue entry
     cmpi.w  #48,(md_q_count)
     bge     rf_fail
-    * allocate a slot not used this frame
+    * allocate a slot not used by this build. It may still be in use by the
+    * published SAT: that is safe because this upload is only DMA'd once this
+    * build is published (md_q_ready), together with the SAT that uses it.
     move.w  (md_frame_stamp),d3
     lea     md_slot_stamp,a1
     move.w  (md_spr_ring),d1
@@ -2545,7 +2586,7 @@ rf_scan:
 1:  move.w  d1,d0
     add.w   d0,d0
     cmp.w   (a1,d0.w),d3
-    dbne    d2,rf_scan                          | loop while slot used this frame
+    dbne    d2,rf_scan                          | loop while slot used this build
     beq.b   rf_fail                             | every slot in use
     move.w  d1,(md_spr_ring)
     * evict the frame previously cached there
@@ -2888,12 +2929,16 @@ md_coin_prev:       ds.b    1
 
 * sprite machinery
     .align 2
-md_sat_shadow:      ds.b    SPR_CAP*8           | full SAT image, DMA'd per frame
+md_sat_buf0:        ds.b    SPR_CAP*8           | SAT image A (front or back)
+md_sat_buf1:        ds.b    SPR_CAP*8           | SAT image B
+md_sat_front:       ds.l    1                   | published SAT: DMA'd / listed at vblank
+md_sat_back:        ds.l    1                   | SAT being built by osd_update_sprite_shadow
 md_sat_bias:        ds.w    1
 md_frame_stamp:     ds.w    1
 md_spr_ring:        ds.w    1
 md_spr_floor:       ds.w    1                   | lowest sprite-pool slot the cache may use
 md_q_count:         ds.w    1
+md_q_ready:         ds.w    1                   | queue entries of published builds
 md_q:               ds.w    2*48                | upload queue {slot, frame} - deep enough for
                                                 | the Andor-Genesis colour cycle, which requests
                                                 | ~40 new frames at once; a small cap dropped the
