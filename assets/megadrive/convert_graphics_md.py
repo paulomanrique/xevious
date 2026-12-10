@@ -122,10 +122,11 @@ def hist_err(hist, cols):
         return float("inf")
     return sum(n * min(lab_dist(c, p) for p in cols) for c, n in hist.items())
 
-def choose_colours(hist, k=15):
-    """weighted k-medoids: <= k colours, all taken from the histogram itself"""
+def choose_colours(hist, k=15, fixed=()):
+    """weighted k-medoids: <= k colours, all taken from the histogram itself;
+    the colours in `fixed` are always kept"""
     cands = sorted(hist)
-    cols = []
+    cols = list(fixed)
     while len(cols) < min(k, len(cands)):
         cols.append(min((c for c in cands if c not in cols),
                         key=lambda c: (hist_err(hist, cols + [c]), c)))
@@ -133,7 +134,7 @@ def choose_colours(hist, k=15):
     while improved:
         improved = False
         base = hist_err(hist, cols)
-        for i in range(len(cols)):
+        for i in range(len(fixed), len(cols)):
             for c in cands:
                 if c in cols:
                     continue
@@ -487,9 +488,24 @@ def main():
     # 6-bit colour indexes the arcade palette directly
     fg_colors = [md_round(palette[c & 0x7F]) if (c & 0x7F) < len(palette) else black
                  for c in range(64)]
-    fmap = quantize_colors(set(fg_colors) - {black}, 14)
+    # 54 colours into 14 slots. Only a few colour codes ever reach the screen:
+    # FG_SHOWN_CODES were read from fg_colorram on ares-for-ai over 7,000
+    # frames of attract (title, hi-scores, demo) plus a game start, and 61 is
+    # the HUD white (drawn by md_hud_render, not the fg layer). Those keep their
+    # exact arcade colours; the 3 slots left go to the other codes by
+    # perceptual k-medoids. The median cut this replaces turned the HUD red
+    # (38) dark, its white into a pale yellow and the yellow logo (54) orange.
+    FG_SHOWN_CODES = (54, 9, 38, 55, 53, 46, 49, 21, 6, 42, 61)
+    shown = []
+    for k in FG_SHOWN_CODES:
+        if fg_colors[k] != black and fg_colors[k] not in shown:
+            shown.append(fg_colors[k])
+    assert len(shown) <= 14
+    fhist = collections.Counter(c for c in fg_colors if c != black)
+    fcols = choose_colours(fhist, 14, fixed=tuple(shown))
+    fmap = {c: nearest(c, fcols) for c in set(fg_colors) - {black}}
     fmap[black] = black
-    fcols = sorted(set(fmap.values()) - {black})
+    fcols = sorted(fcols)
     fslot = {black: 15}                  # black text gets the last slot
     for i, c in enumerate(fcols, start=1):
         fslot[c] = i

@@ -76,7 +76,7 @@
 * overflow tiles live at the tail of the sprite pool, PAST the panel glyphs
 * and the sprite streamer's reach (SPR_SLOTS stops at PANEL_TILE), so they
 * are safe in every mode - the cache uses them unconditionally.
-    .equ    FG_OVF_SLOTS,   96
+    .equ    FG_OVF_SLOTS,   95                  | (attract peak: 115 of 159 live)
     .equ    FG_TOTAL_SLOTS, GFX_FG_CACHE_TILES+FG_OVF_SLOTS
     .equ    FG_OVF_TILE,    GFX_POOL_BASE_TILE+GFX_POOL_TILES-FG_OVF_SLOTS
 * the title logo's flashing metallic face renders into this fixed slot,
@@ -85,7 +85,7 @@
     .equ    LOGO_FACE_SLOT, 12
 * panel glyphs: pre-rendered opaque tiles, independent of the fg cache;
 * placed just below the overflow region at the pool tail
-    .equ    PANEL_GLYPHS,   23
+    .equ    PANEL_GLYPHS,   25
     .equ    PANEL_TILE,     FG_OVF_TILE-PANEL_GLYPHS
 * the title logo's bg patterns are uploaded over the bottom of the sprite pool
 * (enter_title_mode); reserve that many slots so the title sparkle sprite cannot
@@ -106,6 +106,8 @@
     .equ    PG_S,           20
     .equ    PG_O,           21
     .equ    PG_E,           22
+    .equ    PG_1R,          23                  | red 1 / 2: the "1UP" "2UP" labels
+    .equ    PG_2R,          24
 * panel text colours (arcade fg colour codes 0-63)
     .equ    PCOL_TEXT,      61                  | white
     .equ    PCOL_LABEL,     38                  | red
@@ -1402,6 +1404,7 @@ panel_glyph_tbl:
     .byte   CH_SHIP,PCOL_ICON
     .byte   CH_SPACE,PCOL_TEXT                  | solid black
     .byte   0x10,PCOL_LABEL, 0x1C,PCOL_LABEL, 0x18,PCOL_LABEL, 0x0E,PCOL_LABEL  | 19-22: G,S,O,E
+    .byte   0x01,PCOL_LABEL, 0x02,PCOL_LABEL    | 23-24: red 1, 2
     .align 2
 
 md_panel_init:
@@ -1825,14 +1828,27 @@ md_hud_render:
 	lea	md_hud_want,a1
 1:	move.w	(a0)+,d1	| fb_x
 	move.w	(a0)+,d2	| fb_y
-	move.w	(a0)+,d0	| colour<<8 : char (colour unused on MD:
-	andi.w	#0x00FF,d0	|  the glyph tiles have baked-in colours)
+	move.w	(a0)+,d0	| colour<<8 : char (the glyph tiles
+	move.w	d0,d3	|  have baked-in colours)
+	andi.w	#0x00FF,d0
 	cmpi.w	#0x26,d0
 	bcc.b	8f
 	move.b	(a2,d0.w),d0
 	cmpi.b	#0xFF,d0
 	beq.b	8f
 	andi.w	#0x00FF,d0
+* digits are white glyphs; the red label row's "1UP"/"2UP" has red ones
+	lsr.w	#8,d3
+	cmpi.b	#HCOL_LABEL,d3
+	bne.b	4f
+	cmpi.w	#1,d0
+	bne.b	5f
+	moveq	#PG_1R,d0
+	bra.b	4f
+5:	cmpi.w	#2,d0
+	bne.b	4f
+	moveq	#PG_2R,d0
+4:
 	addi.w	#PANEL_TILE,d0
 	ori.w	#0x8000,d0	| priority, PAL0
 	lsr.w	#3,d2	| screen row: 0,1 = score strip, 27 = lives row
