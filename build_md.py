@@ -25,7 +25,7 @@ else:
     LD = os.path.join(_bin, "m68k-elf-ld")
     OBJCOPY = os.path.join(_bin, "m68k-elf-objcopy")
 
-VERSION = "alpha-0.04"
+VERSION = "alpha-0.06"
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 OBJ = os.path.join(ROOT, "obj", "md")
