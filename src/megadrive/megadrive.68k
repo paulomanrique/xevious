@@ -388,6 +388,34 @@ md_boot_splash:
     rts
     .endif
 
+    .ifndef __sega32x__
+* upload freshly requested sprite frames, then the sprite table (called at
+* vblank entry - see md_vblank)
+md_sprite_dma:
+    move.w  (md_q_count),d7
+    beq.b   sat_dma
+    subq.w  #1,d7
+    lea     md_q,a1
+q_loop:
+    moveq   #0,d1
+    move.w  (a1)+,d1                            | slot
+    moveq   #0,d0
+    move.w  (a1)+,d0                            | frame id
+    lsl.l   #7,d0
+    addi.l  #gfx_sprite_frames,d0               | src
+    lsl.w   #7,d1
+    addi.w  #GFX_POOL_BASE_TILE*32,d1           | dest vram
+    moveq   #64,d2
+    bsr     md_dma
+    dbf     d7,q_loop
+    clr.w   (md_q_count)
+sat_dma:
+    move.l  #md_sat_shadow,d0
+    move.w  #VRAM_SAT,d1
+    move.w  #320,d2
+    bra     md_dma
+    .endif
+
 * DMA d2.w words from 68K address d0.l to VRAM address d1.w
 * (interrupts must already be masked; autoincrement assumed 2)
 md_dma:
@@ -455,6 +483,21 @@ md_vblank:
     cmpi.l  #0x00FFFE00,d0
     bhi     md_error
     .endif
+    .ifndef __sega32x__
+* sprite DMA first, while vblank lasts: DMA bandwidth is ~205 bytes/line in
+* vblank but ~18 bytes/line once the display is active, and a DMA from 68000
+* memory holds the 68000 bus for its whole length - which also stalls the Z80
+* reading PCM samples through the bank window. Done after the HUD and the
+* menu checks, the 640-byte SAT DMA ran past vblank in gameplay (~36 lines),
+* cost the PCM4 driver ~35 samples a frame and played the music ~16% slow on
+* accurate emulators and on hardware (PicoDrive does not model it).
+    tst.b   (md_egg_state)
+    bne.b   7f
+    tst.b   (md_opt_state)
+    bne.b   7f
+    bsr     md_sprite_dma
+7:
+    .endif
     bsr     md_read_pads
     bsr     md_display_hold                     | blank-screen hold: blank on
                                                 | Start, reveal when ready
@@ -507,31 +550,7 @@ md_vblank:
     bra.b   1f
 0:  bsr     md_build_dl
 1:  jsr     md_flush_32x
-    .else
-* upload freshly requested sprite frames, then the sprite table
-    move.w  (md_q_count),d7
-    beq.b   sat_dma
-    subq.w  #1,d7
-    lea     md_q,a1
-q_loop:
-    moveq   #0,d1
-    move.w  (a1)+,d1                            | slot
-    moveq   #0,d0
-    move.w  (a1)+,d0                            | frame id
-    lsl.l   #7,d0
-    addi.l  #gfx_sprite_frames,d0               | src
-    lsl.w   #7,d1
-    addi.w  #GFX_POOL_BASE_TILE*32,d1           | dest vram
-    moveq   #64,d2
-    bsr     md_dma
-    dbf     d7,q_loop
-    clr.w   (md_q_count)
-sat_dma:
-    move.l  #md_sat_shadow,d0
-    move.w  #VRAM_SAT,d1
-    move.w  #320,d2
-    bsr     md_dma
-    .endif
+    .endif                                      | (MD: sprite DMA ran at vblank entry)
 
     bsr     md_check_mode
     bsr     md_check_menu
