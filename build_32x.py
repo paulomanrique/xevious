@@ -58,6 +58,11 @@ MDFLAGS = ("-m68000 --register-prefix-optional "
            "--defsym __megadrive__=1 --defsym __sega32x__=1 --defsym RELEASE=1")
 if DEBUG:
     MDFLAGS += " --defsym DEBUG=1"
+# pass through extra assembler symbols: py build_32x.py [debug] --defsym NAME=V ...
+_args = sys.argv[1:]
+for _i, _a in enumerate(_args):
+    if _a == "--defsym" and _i + 1 < len(_args):
+        MDFLAGS += " --defsym " + _args[_i + 1]
 
 # 68000 program: m68k_crt1 (blob+shim) MUST be first so the blob lands at 0x3F0
 M68K_SOURCES = [

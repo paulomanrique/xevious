@@ -396,6 +396,22 @@ md_boot_splash:
     .endif
 
     .ifndef __sega32x__
+* Andor Genesis glow: the core pulses andor_genesis_colour through cluts 2-6,
+* which differ in one colour only; the converter maps that colour of the
+* Andor's frames to CRAM entry GFX_GLOW_CRAM, rewritten here every vblank.
+md_andor_glow:
+    moveq   #0,d0
+    move.b  (andor_genesis_colour),d0
+    subq.w  #GFX_GLOW_FIRST,d0
+    cmpi.w  #GFX_GLOW_N-1,d0
+    bhi.b   9f                                  | not cycling: entry unused
+    add.w   d0,d0
+    lea     gfx_andor_glow,a0
+    move.w  (a0,d0.w),d0
+    VDP_W_CRAM (GFX_GLOW_CRAM*2)
+    move.w  d0,(VDP_DATA)
+9:  rts
+
 * upload freshly requested sprite frames, then the sprite table (called at
 * vblank entry - see md_vblank)
 md_sprite_dma:
@@ -521,6 +537,7 @@ md_vblank:
     tst.b   (md_opt_state)
     bne.b   7f
     bsr     md_sprite_dma
+    bsr     md_andor_glow
 7:
     .endif
     bsr     md_read_pads
@@ -2459,7 +2476,11 @@ spr_emit:
     moveq   #0,d4
     move.w  d3,d4
     add.l   d4,d4
+    .ifdef __sega32x__
+    lea     gfx_sprite_combo_tbl_32x,a0         | per-clut Andor frames (exact colours)
+    .else
     lea     gfx_sprite_combo_tbl,a0
+    .endif
     adda.l  d4,a0
     move.w  (a0),d3                             | descriptor
     cmpi.w  #0xFFFF,d3

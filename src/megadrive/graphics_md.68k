@@ -2,23 +2,27 @@
 
 * bg title colors (from 12)
 * bg title: 232 combos -> 131 patterns (4192 bytes)
-* palettes: game bg mean dE 0.38, sprites mean dE 0.26; bg combos per line PAL1/2/3 = 1113/47/2
-* bg game: 1162 combos -> 930 patterns (29760 bytes)
-* sprites: 1030 combos -> 835 frames (106880 bytes)
-* 32X: 835 frames (213760 bytes), 128-colour palette
+* Andor glow: 41 sprite codes x cluts (2, 3, 4, 5, 6), value 1 -> PAL3 slot 15
+* palettes: game bg mean dE 0.32, sprites mean dE 0.30; bg combos per line PAL1/2/3 = 1053/54/55
+* bg game: 1162 combos -> 931 patterns (29792 bytes)
+* sprites: 1030 combos -> 709 frames (90752 bytes)
+* 32X: 863 frames (220928 bytes), 128-colour palette
 * fg: 54 distinct colors -> 14 slots
-* VRAM: bg 930 tiles @1, pool 349 tiles @931 (87 frames), fg cache @1408
+* VRAM: bg 931 tiles @1, pool 348 tiles @932 (87 frames), fg cache @1408
 * 32X egg: 320x224 image, 255-colour palette
-* egg: 292 tiles (pool 349)
+* egg: 292 tiles (pool 348)
 
     .equ GFX_BG_BASE_TILE, 1
-    .equ GFX_N_BG, 930
-    .equ GFX_POOL_BASE_TILE, 931
-    .equ GFX_POOL_TILES, 349
+    .equ GFX_N_BG, 931
+    .equ GFX_POOL_BASE_TILE, 932
+    .equ GFX_POOL_TILES, 348
     .equ GFX_POOL_FRAMES, 87
     .equ GFX_N_TITLE, 131
-    .equ GFX_N_FRAMES, 835
+    .equ GFX_N_FRAMES, 709
     .equ GFX_SP_COMBO_CLUTS, 64
+    .equ GFX_GLOW_FIRST, 2
+    .equ GFX_GLOW_N, 5
+    .equ GFX_GLOW_CRAM, 63
     .equ GFX_FG_CACHE_BASE, 1408
     .equ GFX_FG_CACHE_TILES, 64
     .equ GFX_EGG_NTILES, 292
@@ -36,6 +40,7 @@
     .global gfx_egg_palette1
     .global gfx_egg_tiles
     .global gfx_egg_nt
+    .global gfx_andor_glow
 
     .section .rodata
 
@@ -43,8 +48,8 @@
 gfx_palettes_game:
     .word 0x0000,0x0E00,0x0E80,0x06C0,0x0442,0x0662,0x0444,0x0684,0x0088,0x0688,0x002A,0x026A,0x0AAA,0x00AC,0x08EE,0x0000   | PAL0 fg/hud
     .word 0x0000,0x0022,0x0042,0x0062,0x0A62,0x0E62,0x0244,0x0E44,0x0064,0x0284,0x0226,0x0666,0x0268,0x0488,0x048A,0x0AAA   | PAL1 bg game
-    .word 0x0000,0x0000,0x0E80,0x0222,0x0E62,0x0004,0x0444,0x0666,0x0008,0x0888,0x000A,0x048A,0x0AAA,0x0CCC,0x000E,0x0EEE   | PAL2 sprites
-    .word 0x0000,0x0000,0x0244,0x0006,0x0466,0x0666,0x0008,0x0688,0x000A,0x08AA,0x0ACC,0x000E,0x008E,0x00EE,0x06EE,0x0EEE   | PAL3 sprites
+    .word 0x0000,0x0000,0x0E80,0x0E62,0x0004,0x0444,0x0284,0x0666,0x0008,0x0888,0x000A,0x0AAA,0x000E,0x008E,0x00EE,0x0EEE   | PAL2 sprites
+    .word 0x0000,0x0000,0x0244,0x0226,0x0466,0x0248,0x0488,0x0688,0x048A,0x08AA,0x0AAA,0x0ACC,0x000E,0x06EE,0x0EEE,0x000E   | PAL3 sprites
 gfx_palette_title:
     .word 0x0000,0x0E00,0x0CC0,0x0022,0x0042,0x0062,0x0E82,0x0444,0x0284,0x0268,0x048A,0x0EEE,0x0000,0x0000,0x0000,0x0000
 
@@ -60,6 +65,15 @@ gfx_title_patterns:
     .align 2
 gfx_sprite_combo_tbl:
     .incbin "gfx_sprite_combo.bin"
+    .ifdef __sega32x__
+    .global gfx_sprite_combo_tbl_32x
+    .align 2
+gfx_sprite_combo_tbl_32x:
+    .incbin "gfx_sprite_combo_32x.bin"
+    .endif
+    .align 2
+gfx_andor_glow:
+    .word 0x000E,0x000A,0x0008,0x0006,0x0000   | PAL3 slot 15 per andor_genesis_colour 2..6
     .balign 128
 gfx_sprite_frames:
     .incbin "gfx_sprite_frames.bin"
