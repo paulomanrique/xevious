@@ -414,12 +414,23 @@ md_andor_glow:
 
 * upload freshly requested sprite frames, then the sprite table (called at
 * vblank entry - see md_vblank)
+    .equ    SPR_DMA_BUDGET, 12                  | sprite frames uploaded per vblank (~21 lines)
 md_sprite_dma:
-* Only the uploads of PUBLISHED builds go now: a build still in progress may
-* have re-used a slot that the published SAT shows, so its uploads wait until
-* that build is published (os_hide_done sets md_q_ready). Those pending
-* entries move to the front of the queue.
-    move.w  (md_q_ready),d7
+* Only the uploads of PUBLISHED builds go: a build still in progress may
+* re-use a slot that the displayed SAT shows, so its uploads wait until that
+* build is published (os_hide_done sets md_q_ready).
+* At most SPR_DMA_BUDGET frames go per vblank. Each costs ~1.75 lines of
+* vblank DMA (measured on ares), so the 20-25 frames the Andor Genesis can
+* request at once ran 40-75 lines into the display: the new SAT landed late
+* and the top of the screen showed the old SAT over slots already holding new
+* frames (a garbled Andor for one frame). When the budget cuts the uploads
+* short, the SAT stays as it is until the published build's frames are all
+* in; spr_resolve_frame never hands out a slot the displayed SAT still uses.
+    move.w  (md_q_ready),d6
+    cmpi.w  #SPR_DMA_BUDGET,d6
+    bls.b   0f
+    moveq   #SPR_DMA_BUDGET,d6                  | the rest waits for the next vblank
+0:  move.w  d6,d7
     beq.b   q_keep
     subq.w  #1,d7
     lea     md_q,a1
@@ -436,11 +447,12 @@ q_loop:
     bsr     md_dma
     dbf     d7,q_loop
 q_keep:
+    sub.w   d6,(md_q_ready)                     | uploaded entries leave the queue
     move.w  (md_q_count),d7
-    sub.w   (md_q_ready),d7                     | pending (unpublished) entries
+    sub.w   d6,d7
     move.w  d7,(md_q_count)
     beq.b   q_done
-    move.w  (md_q_ready),d0
+    move.w  d6,d0
     beq.b   q_done                              | nothing uploaded: already in place
     lsl.w   #2,d0
     lea     md_q,a0
@@ -449,12 +461,15 @@ q_keep:
 1:  move.l  (a1)+,(a0)+
     dbf     d7,1b
 q_done:
-    clr.w   (md_q_ready)
+    tst.w   (md_q_ready)
+    bne.b   9f                                  | frames still missing: keep the old SAT
 sat_dma:
+    move.w  (md_front_stamp),(md_vram_stamp)
     move.l  (md_sat_front),d0
     move.w  #VRAM_SAT,d1
     move.w  #320,d2
     bra     md_dma
+9:  rts
     .endif
 
 * DMA d2.w words from 68K address d0.l to VRAM address d1.w
@@ -1280,6 +1295,8 @@ md_spr_invalidate:
     dbf     d7,3b
     clr.w   (md_q_count)
     clr.w   (md_q_ready)
+    move.w  (md_frame_stamp),(md_vram_stamp)    | no SAT slot to protect
+    move.w  (md_frame_stamp),(md_front_stamp)
     movem.l (a7)+,d7/a0
     rts
 
@@ -2373,6 +2390,7 @@ os_hide_done:
     move.l  (md_sat_back),(md_sat_front)
     move.l  d0,(md_sat_back)
     move.w  (md_q_count),(md_q_ready)           | its frame uploads go with it
+    move.w  (md_frame_stamp),(md_front_stamp)
     move.w  (a7)+,sr
     movem.l (a7)+,d0-d7/a0-a6
     rts
@@ -2582,7 +2600,7 @@ bdl_done:
 
 * d4 = frame id -> d4 = VRAM tile index (0 = not resident, upload queued)
 spr_resolve_frame:
-    movem.l d0-d3/a0-a1,-(a7)
+    movem.l d0-d3/d5-d6/a0-a1,-(a7)
     lea     md_frame_slot,a0
     move.w  d4,d0
     add.w   d0,d0
@@ -2591,10 +2609,14 @@ spr_resolve_frame:
     * miss: need a free queue entry
     cmpi.w  #48,(md_q_count)
     bge     rf_fail
-    * allocate a slot not used by this build. It may still be in use by the
-    * published SAT: that is safe because this upload is only DMA'd once this
-    * build is published (md_q_ready), together with the SAT that uses it.
+    * allocate a slot used neither by this build nor by any build from the
+    * one whose SAT is in VRAM onwards (md_vram_stamp): uploads can be spread
+    * over several vblanks (SPR_DMA_BUDGET) while that SAT is still shown.
+    * A slot is protected when its age (builds since its last use) is within
+    * d5 = builds since the displayed one.
     move.w  (md_frame_stamp),d3
+    move.w  d3,d5
+    sub.w   (md_vram_stamp),d5
     lea     md_slot_stamp,a1
     move.w  (md_spr_ring),d1
     move.w  #SPR_SLOTS-1,d2
@@ -2606,9 +2628,11 @@ rf_scan:
     move.w  (md_spr_floor),d1                   | wrap above the reserved title slots
 1:  move.w  d1,d0
     add.w   d0,d0
-    cmp.w   (a1,d0.w),d3
-    dbne    d2,rf_scan                          | loop while slot used this build
-    beq.b   rf_fail                             | every slot in use
+    move.w  d3,d6
+    sub.w   (a1,d0.w),d6                        | age of the slot
+    cmp.w   d5,d6
+    dbhi    d2,rf_scan                          | loop while the slot is protected
+    bls.b   rf_fail                             | every slot protected
     move.w  d1,(md_spr_ring)
     * evict the frame previously cached there
     lea     md_slot_frame,a0
@@ -2642,11 +2666,11 @@ rf_hit:
     lsl.w   #2,d1
     addi.w  #GFX_POOL_BASE_TILE,d1
     move.w  d1,d4
-    movem.l (a7)+,d0-d3/a0-a1
+    movem.l (a7)+,d0-d3/d5-d6/a0-a1
     rts
 rf_fail:
     moveq   #0,d4
-    movem.l (a7)+,d0-d3/a0-a1
+    movem.l (a7)+,d0-d3/d5-d6/a0-a1
     rts
 
 ***************************************************************
@@ -2960,6 +2984,8 @@ md_spr_ring:        ds.w    1
 md_spr_floor:       ds.w    1                   | lowest sprite-pool slot the cache may use
 md_q_count:         ds.w    1
 md_q_ready:         ds.w    1                   | queue entries of published builds
+md_front_stamp:     ds.w    1                   | build stamp of md_sat_front
+md_vram_stamp:      ds.w    1                   | build stamp of the SAT in VRAM
 md_q:               ds.w    2*48                | upload queue {slot, frame} - deep enough for
                                                 | the Andor-Genesis colour cycle, which requests
                                                 | ~40 new frames at once; a small cap dropped the
