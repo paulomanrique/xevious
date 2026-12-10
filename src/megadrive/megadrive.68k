@@ -2150,8 +2150,8 @@ bg_write:
     beq.b   5f
     bset    #12,d5
 5:  eor.w   d5,d4
-    andi.w  #0x1FFF,d4
-    ori.w   #0x2000,d4                          | PAL1
+    andi.w  #0x7FFF,d4                          | palette line comes from the combo
+                                                | (game tiles PAL1-3, title PAL1)
     * compute plane B VDP command from the arcade offset (no cached table):
     * bg row = offset&0x3F, md col = MD_LEFT_COL + ((29 - offset>>6) & 31)
     move.w  d0,d2
@@ -2408,7 +2408,11 @@ spr_emit:
     blt     emit_hide
     cmpi.w  #384,d1
     bgt     emit_hide
-    * combo lookup: descriptor = tbl[(clut<<9 | code)*2]
+    * combo lookup: descriptor = tbl[(clut<<9 | code)*2]. The table stops at
+    * GFX_SP_COMBO_CLUTS cluts (no sprite uses a higher one): treat any higher
+    * clut as an unused combo, exactly what the old full-size table held there.
+    cmpi.w  #GFX_SP_COMBO_CLUTS,d3
+    bhs     emit_hide
     move.w  d3,-(a7)
     lsl.w   #8,d3
     add.w   d3,d3                               | clut<<9 (combo is 16 bits)

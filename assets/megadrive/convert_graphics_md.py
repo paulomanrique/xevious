@@ -13,9 +13,10 @@ Outputs (src/megadrive):
 Also dumps PNG preview sheets in assets/megadrive/dumps for visual checks.
 
 Combo table word formats:
-  bg:     0x8000 + (vflip<<12) + (hflip<<11) + tile_index   (tile in VRAM tiles;
-          palette bits added at runtime: PAL1 fixed; 0x0000 = unused combo)
-          for title combos tile_index is relative to the sprite-pool base.
+  bg:     0x8000 + (pal<<13) + (vflip<<12) + (hflip<<11) + tile_index (tile in
+          VRAM tiles; pal = MD palette line 1-3, bits 14-13 as in a nametable
+          word; 0x0000 = unused combo). Title combos are PAL1 (title palette)
+          and their tile_index is relative to the sprite-pool base.
   sprite: (vflip<<15) + (hflip<<14) + (pal<<13) + frame_id  (0xFFFF = unused;
           pal: 0 -> PAL2, 1 -> PAL3)
 """
@@ -77,25 +78,95 @@ def quantize_colors(colors, target):
     reduced = strip.quantize(colors=target, dither=0).convert("RGB")
     return {c: md_round(reduced.getpixel((i, 0))) for i, c in enumerate(colors)}
 
-def _is_gray(c):
-    r, g, b = c
-    return max(r, g, b) - min(r, g, b) <= 24 and max(r, g, b) > 40
+# ---------------- joint palette optimisation ----------------
+# The Mega Drive has 4 lines of 15 colours. PAL0 belongs to the fg/HUD text and
+# PAL1 is swapped for the title palette on menu screens, so the in-game
+# graphics share PAL1-PAL3: every game bg tile combo picks the line (1, 2 or 3)
+# that shows it best, every sprite clut picks PAL2 or PAL3 (never PAL1: it
+# changes on the title). Each line holds only colours that occur in the arcade
+# palette - nothing is invented - chosen to minimise the perceptual error
+# (CIELAB dE) summed over every pixel of every used combo. This replaced an
+# unweighted median cut that turned the grey metal sprites yellow/blue, the
+# Solvalou's blue teal, and left 4 sprite slots unused.
 
-def quantize_bg_preserve_gray(colors, total, gray_slots=4):
-    """Like quantize_colors, but reserves a small neutral gray ramp so grays
-    don't get median-cut-merged into nearby browns. Plain quantization folded the
-    rocky-coastline grays (109,109,109)->(146,109,73) and (73,73,73)->(73,73,36),
-    turning the gray cliffs brown; reserving the ramp keeps them gray."""
-    colors = set(colors)
-    grays = {c for c in colors if _is_gray(c)}
-    non = colors - grays
-    gmapping = quantize_colors(grays, min(gray_slots, len(grays))) if grays else {}
-    n_gray = len(set(gmapping.values()))
-    nmapping = quantize_colors(non, max(1, total - n_gray)) if non else {}
-    out = {}
-    out.update(nmapping)
-    out.update(gmapping)                    # grays win (the sets are disjoint)
-    return out
+def _srgb_lin(u):
+    u /= 255.0
+    return ((u + 0.055) / 1.055) ** 2.4 if u > 0.04045 else u / 12.92
+
+def rgb_to_lab(c):
+    r, g, b = (_srgb_lin(v) for v in c)
+    x = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047
+    y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    z = (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883
+    f = lambda t: t ** (1 / 3) if t > 0.008856 else 7.787 * t + 16 / 116
+    fx, fy, fz = f(x), f(y), f(z)
+    return (116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz))
+
+_lab_cache = {}
+def lab_dist(a, b):
+    key = (a, b)
+    d = _lab_cache.get(key)
+    if d is None:
+        la, lb = rgb_to_lab(a), rgb_to_lab(b)
+        d = sum((x - y) ** 2 for x, y in zip(la, lb)) ** 0.5
+        _lab_cache[key] = d
+    return d
+
+def nearest(col, cols):
+    return min(cols, key=lambda p: (lab_dist(col, p), p))
+
+def hist_err(hist, cols):
+    if not hist:
+        return 0.0
+    if not cols:
+        return float("inf")
+    return sum(n * min(lab_dist(c, p) for p in cols) for c, n in hist.items())
+
+def choose_colours(hist, k=15):
+    """weighted k-medoids: <= k colours, all taken from the histogram itself"""
+    cands = sorted(hist)
+    cols = []
+    while len(cols) < min(k, len(cands)):
+        cols.append(min((c for c in cands if c not in cols),
+                        key=lambda c: (hist_err(hist, cols + [c]), c)))
+    improved = True
+    while improved:
+        improved = False
+        base = hist_err(hist, cols)
+        for i in range(len(cols)):
+            for c in cands:
+                if c in cols:
+                    continue
+                trial = cols[:i] + [c] + cols[i + 1:]
+                e = hist_err(hist, trial)
+                if e < base - 1e-9:
+                    cols, base, improved = trial, e, True
+    return sorted(cols)
+
+def optimise_palettes(items, n_lines=3, restarts=16, iters=16):
+    """items: list of (histogram, allowed_lines). Alternates between choosing
+    each line's colours and moving every item to its best allowed line, from
+    several deterministic random starts. Returns (lines, assignment)."""
+    import random
+    best = None
+    for seed in range(restarts):
+        rnd = random.Random(seed)
+        asg = [rnd.choice(allowed) for _, allowed in items]
+        lines = None
+        for _ in range(iters):
+            hists = [collections.Counter() for _ in range(n_lines)]
+            for (hist, _), a in zip(items, asg):
+                hists[a].update(hist)
+            lines = [choose_colours(h) for h in hists]
+            new = [min(allowed, key=lambda i: (hist_err(hist, lines[i]), i))
+                   for hist, allowed in items]
+            if new == asg:
+                break
+            asg = new
+        total = sum(hist_err(h, lines[a]) for (h, _), a in zip(items, asg))
+        if best is None or total < best[0]:
+            best = (total, lines, asg)
+    return best[1], best[2]
 
 # ---------------- pattern helpers ----------------
 
@@ -171,8 +242,6 @@ def main():
                 game_colors.update(baked)
 
     black = (0, 0, 0)
-    gmap = quantize_bg_preserve_gray(game_colors - {black}, 15)
-    gmap[black] = black
     tmap = quantize_colors(title_colors - {black}, 15)
     tmap[black] = black
 
@@ -185,9 +254,7 @@ def main():
             slot[c] = i
         return slot, [black] + cols + [black] * (15 - len(cols))
 
-    gslot, gpal = build_pal(gmap)
     tslot, tpal = build_pal(tmap)
-    report.append(f"bg game colors {len(gpal)} (quantized from {len(game_colors)})")
     report.append(f"bg title colors (from {len(title_colors)})")
 
     def dedup_patterns(combos, cmap, slot):
@@ -205,10 +272,7 @@ def main():
             combo_entries[(tile, clut)] = (pid, hf, vf)
         return patterns, combo_entries
 
-    g_patterns, g_entries = dedup_patterns(game_combos, gmap, gslot)
     t_patterns, t_entries = dedup_patterns(title_combos, tmap, tslot)
-    report.append(f"bg game: {len(game_combos)} combos -> {len(g_patterns)} patterns "
-                  f"({len(g_patterns)*32} bytes)")
     report.append(f"bg title: {len(title_combos)} combos -> {len(t_patterns)} patterns "
                   f"({len(t_patterns)*32} bytes)")
 
@@ -229,45 +293,78 @@ def main():
             sp_combos.append((idx, clut, baked))
             clut_cols[clut].update(c for c in baked if c != TRANSPARENT)
 
-    def greedy_split(cmap, cap=15):
-        bins = [set(), set()]
-        assign = {}
-        for clut, cols in sorted(clut_cols.items(), key=lambda kv: -len(kv[1])):
-            mapped = {cmap[c] for c in cols}
-            for i in (0, 1):
-                if len(bins[i] | mapped) <= cap:
-                    bins[i] |= mapped
-                    assign[clut] = i
-                    break
-            else:
-                return None, None
-        return bins, assign
+    # ---------- joint palette optimisation (game bg + sprites) ----------
+    def hist_of(pixels, drop):
+        h = collections.Counter(pixels)
+        for d in drop:
+            h.pop(d, None)
+        return h
 
-    all_sp_colors = set().union(*clut_cols.values())
-    for target in range(30, 19, -1):
-        smap = quantize_colors(all_sp_colors, target)
-        bins, clut_pal = greedy_split(smap)
-        if bins is not None:
-            break
-    assert bins is not None, "sprite palette split failed at 20 colors"
-    report.append(f"sprites: {len(all_sp_colors)} colors -> {target} quantized, "
-                  f"split {len(bins[0])}/{len(bins[1])}")
+    # line index 0/1/2 = PAL1/PAL2/PAL3. bg black is slot 0 (backdrop) in every
+    # line; sprite black is an opaque colour and needs a slot.
+    items, item_keys = [], []
+    for tile, clut, baked in game_combos:
+        items.append((hist_of(baked, (black,)), (0, 1, 2)))
+        item_keys.append(("bg", (tile, clut)))
+    for clut in sorted(clut_cols):
+        h = collections.Counter()
+        for idx, c2, baked in sp_combos:
+            if c2 == clut:
+                h.update(px for px in baked if px != TRANSPARENT)
+        items.append((h, (1, 2)))
+        item_keys.append(("sp", clut))
+    lines, line_of = optimise_palettes(items)
+    bg_line = {k: a for (kind, k), a in zip(item_keys, line_of) if kind == "bg"}
+    clut_pal = {k: a - 1 for (kind, k), a in zip(item_keys, line_of) if kind == "sp"}
+
+    def err_report(kind):
+        tot = sum(hist_err(h, lines[a]) for (h, _), (k2, _), a
+                  in zip(items, item_keys, line_of) if k2 == kind)
+        px = sum(sum(h.values()) for (h, _), (k2, _) in zip(items, item_keys) if k2 == kind)
+        return tot / max(1, px)
+    report.append("palettes: game bg mean dE %.2f, sprites mean dE %.2f; "
+                  "bg combos per line PAL1/2/3 = %s" % (
+                      err_report("bg"), err_report("sp"),
+                      "/".join(str(sum(1 for a in bg_line.values() if a == i))
+                               for i in range(3))))
+
+    # PAL1: bg only (slot 0 = backdrop black)
+    gslot = {black: 0}
+    for i, c in enumerate(lines[0], start=1):
+        gslot[c] = i
+    gpal = [black] + lines[0] + [black] * (15 - len(lines[0]))
 
     def build_sp_pal(cols):
         # slot 0 is the hardware-transparent entry, colours start at slot 1, so
         # the emitted palette MUST lead with black -> 16 words total. Without it
         # every slot is off by one (and PAL3 lands a CRAM entry early), which
         # turns e.g. the silver Toroid ring red. (Mirrors build_pal for bg.)
-        cols = sorted(cols)
         slot = {}
         for i, c in enumerate(cols, start=1):
             slot[c] = i
-        return slot, [black] + cols + [black] * (15 - len(cols))
+        return slot, [black] + list(cols) + [black] * (15 - len(cols))
 
     sslot = [None, None]
     spal = [None, None]
-    sslot[0], spal[0] = build_sp_pal(bins[0])
-    sslot[1], spal[1] = build_sp_pal(bins[1])
+    sslot[0], spal[0] = build_sp_pal(lines[1])
+    sslot[1], spal[1] = build_sp_pal(lines[2])
+    line_slot = [gslot, sslot[0], sslot[1]]
+
+    # game bg patterns: dedup per (line, canonical pixels)
+    g_patterns, g_entries, g_ids = [], {}, {}
+    for tile, clut, baked in game_combos:
+        a = bg_line[(tile, clut)]
+        slots = tuple(0 if c == black else line_slot[a][nearest(c, lines[a])]
+                      for c in baked)
+        can, hf, vf = canon(slots, 8, 8)
+        pid = g_ids.get(can)
+        if pid is None:
+            pid = len(g_patterns)
+            g_ids[can] = pid
+            g_patterns.append(tile_4bpp(can))
+        g_entries[(tile, clut)] = (pid, a + 1, hf, vf)
+    report.append(f"bg game: {len(game_combos)} combos -> {len(g_patterns)} patterns "
+                  f"({len(g_patterns)*32} bytes)")
 
     frames = []
     frames32x = []          # parallel to frames (same fid): 8bpp full arcade colour
@@ -275,7 +372,8 @@ def main():
     sp_entries = {}
     for idx, clut, baked in sp_combos:
         pal = clut_pal[clut]
-        slots = tuple(0 if c == TRANSPARENT else sslot[pal][smap[c]] for c in baked)
+        slots = tuple(0 if c == TRANSPARENT else sslot[pal][nearest(c, lines[pal + 1])]
+                      for c in baked)
         can, hf, vf = canon(slots, 16, 16)
         key = (pal, can)
         fid = frame_ids.get(key)
@@ -364,18 +462,22 @@ def main():
 
     # ---------- combo tables ----------
     bg_combo = bytearray(2 * 65536)
-    for (tile, clut), (pid, hf, vf) in g_entries.items():
-        word = 0x8000 | (vf << 12) | (hf << 11) | (BG_BASE_TILE + pid)
+    for (tile, clut), (pid, line, hf, vf) in g_entries.items():
+        word = 0x8000 | (line << 13) | (vf << 12) | (hf << 11) | (BG_BASE_TILE + pid)
         idx = (clut << 9) | tile
         bg_combo[idx * 2] = word >> 8
         bg_combo[idx * 2 + 1] = word & 0xFF
     for (tile, clut), (pid, hf, vf) in t_entries.items():
-        word = 0x8000 | (vf << 12) | (hf << 11) | (POOL_BASE_TILE + pid)
+        word = 0x8000 | (1 << 13) | (vf << 12) | (hf << 11) | (POOL_BASE_TILE + pid)
         idx = (clut << 9) | tile
         bg_combo[idx * 2] = word >> 8
         bg_combo[idx * 2 + 1] = word & 0xFF
 
-    sp_combo = bytearray(b"\xFF" * (2 * 65536))
+    # Only cluts below SP_COMBO_CLUTS are stored (the highest used is 54); the
+    # 68000 lookup treats any higher clut as unused. Keeps the MD ROM in 1 MB.
+    SP_COMBO_CLUTS = 64
+    assert all(clut < SP_COMBO_CLUTS for (_, clut) in sp_entries), "raise SP_COMBO_CLUTS"
+    sp_combo = bytearray(b"\xFF" * (2 * 512 * SP_COMBO_CLUTS))
     for (idx, clut), (fid, pal, hf, vf) in sp_entries.items():
         word = (vf << 15) | (hf << 14) | (pal << 13) | fid
         i = (clut << 9) | idx
@@ -534,6 +636,7 @@ def main():
         f.write(f"    .equ GFX_POOL_FRAMES, {pool_tiles // 4}\n")
         f.write(f"    .equ GFX_N_TITLE, {len(t_patterns)}\n")
         f.write(f"    .equ GFX_N_FRAMES, {len(frames)}\n")
+        f.write(f"    .equ GFX_SP_COMBO_CLUTS, {SP_COMBO_CLUTS}\n")
         f.write(f"    .equ GFX_FG_CACHE_BASE, {FG_CACHE_BASE}\n")
         f.write(f"    .equ GFX_FG_CACHE_TILES, {FG_CACHE_TILES}\n")
         f.write(f"    .equ GFX_EGG_NTILES, {len(egg_tiles)}\n\n")
