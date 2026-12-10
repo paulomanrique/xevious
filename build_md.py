@@ -11,10 +11,19 @@ debug: defines DEBUG=1 (skip splash etc. via OPT_* overrides in megadrive.68k)
 """
 import os, subprocess, sys
 
-SGDK_BIN = r"C:\Games\Sega - Mega Drive\SGDK\bin"
-AS = os.path.join(SGDK_BIN, "as.exe")
-LD = os.path.join(SGDK_BIN, "ld.exe")
-OBJCOPY = os.path.join(SGDK_BIN, "objcopy.exe")
+if os.name == "nt":
+    SGDK_BIN = r"C:\Games\Sega - Mega Drive\SGDK\bin"
+    AS = os.path.join(SGDK_BIN, "as.exe")
+    LD = os.path.join(SGDK_BIN, "ld.exe")
+    OBJCOPY = os.path.join(SGDK_BIN, "objcopy.exe")
+else:
+    # any m68k-elf binutils on PATH, else marsdev's under /opt/toolchains/mars
+    import shutil
+    _bin = os.path.dirname(shutil.which("m68k-elf-as") or
+                           "/opt/toolchains/mars/m68k-elf/bin/m68k-elf-as")
+    AS = os.path.join(_bin, "m68k-elf-as")
+    LD = os.path.join(_bin, "m68k-elf-ld")
+    OBJCOPY = os.path.join(_bin, "m68k-elf-objcopy")
 
 VERSION = "alpha-0.03"
 
