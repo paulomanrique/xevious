@@ -810,11 +810,31 @@ md_egg_exit:
 1:  move.w  (a0)+,(VDP_DATA)
     dbf     d7,1b
     move.w  #VDPR17,(VDP_CTRL)                 | re-enable the HUD window
+    bsr     md_fg_ovf_invalidate               | egg tiles overwrote the fg overflow glyphs
     bsr     md_redraw_all                      | rebuild plane A/B from the core shadows
     move.w  #VDPR01_ON,(VDP_CTRL)
     clr.b   (md_egg_state)
     clr.b   (md_konami_step)
     bra     md_egg_done
+
+* The egg image (GFX_EGG_NTILES from the pool base) runs into the fg cache
+* overflow tiles at the pool tail (FG_OVF_TILE). Forget every overflow slot,
+* so the redraw renders those glyphs again instead of showing egg tiles
+* ("PLAYER ONE" came out as ".LAYE_ ONE" after Start on the egg screen).
+* The cells still counted against the old slots are released as md_redraw_all
+* re-points them.
+md_fg_ovf_invalidate:
+    lea     md_fg_slot_key+GFX_FG_CACHE_TILES*2,a1
+    lea     md_fg_key_slot,a0
+    move.w  #FG_OVF_SLOTS-1,d7
+1:  move.w  (a1),d0
+    cmpi.w  #0xFFFF,d0
+    beq.b   2f
+    clr.b   (a0,d0.w)                          | key -> no slot
+    move.w  #0xFFFF,(a1)                       | slot -> no key
+2:  addq.l  #2,a1
+    dbf     d7,1b
+    rts
 
 * rebuild both nametables from the (frozen, intact) core shadows
 md_redraw_all:
