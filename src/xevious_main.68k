@@ -1592,7 +1592,11 @@ str5th:
     .align 2
 
 init_high_score_table: | $10D9
+    .ifdef  __megadrive__
+    move.l    ROM_high_score_tbl_pointer,a0     | RAM on a cartridge (xevious_ram)
+    .else
     move.l    ROM_high_score_tbl_pointer(pc),a0
+    .endif
     lea       high_score_1st_msb,a1             | byte-swapped
     moveq     #0x50-1,d7
 1:  move.b    (a0)+,(a1)+
@@ -1607,8 +1611,13 @@ init_high_score_table: | $10D9
 start_area:
 	dc.w	OPT_START_AREA-1
 	
+* __megadrive__: written by xevious_reset, so on a ROM cartridge it must live
+* in RAM (see xevious_ram.68k); in .text the write is lost and the attract
+* "BEST 5" table is copied from address 0 (garbled names and scores).
+	.ifndef	__megadrive__
 ROM_high_score_tbl_pointer:
 	.long	0
+	.endif
 	
 ROM_high_score: 
   .byte 0, 0x40, 0
