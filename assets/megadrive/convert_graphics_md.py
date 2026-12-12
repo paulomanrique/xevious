@@ -13,9 +13,10 @@ Outputs (src/megadrive):
 Also dumps PNG preview sheets in assets/megadrive/dumps for visual checks.
 
 Combo table word formats:
-  bg:     0x8000 + (vflip<<12) + (hflip<<11) + tile_index   (tile in VRAM tiles;
-          palette bits added at runtime: PAL1 fixed; 0x0000 = unused combo)
-          for title combos tile_index is relative to the sprite-pool base.
+  bg:     0x8000 + (pal<<13) + (vflip<<12) + (hflip<<11) + tile_index (tile in
+          VRAM tiles; pal = MD palette line 1-3, bits 14-13 as in a nametable
+          word; 0x0000 = unused combo). Title combos are PAL1 (title palette)
+          and their tile_index is relative to the sprite-pool base.
   sprite: (vflip<<15) + (hflip<<14) + (pal<<13) + frame_id  (0xFFFF = unused;
           pal: 0 -> PAL2, 1 -> PAL3)
 """
@@ -77,25 +78,98 @@ def quantize_colors(colors, target):
     reduced = strip.quantize(colors=target, dither=0).convert("RGB")
     return {c: md_round(reduced.getpixel((i, 0))) for i, c in enumerate(colors)}
 
-def _is_gray(c):
-    r, g, b = c
-    return max(r, g, b) - min(r, g, b) <= 24 and max(r, g, b) > 40
+# ---------------- joint palette optimisation ----------------
+# The Mega Drive has 4 lines of 15 colours. PAL0 belongs to the fg/HUD text and
+# PAL1 is swapped for the title palette on menu screens, so the in-game
+# graphics share PAL1-PAL3: every game bg tile combo picks the line (1, 2 or 3)
+# that shows it best, every sprite clut picks PAL2 or PAL3 (never PAL1: it
+# changes on the title). Each line holds only colours that occur in the arcade
+# palette - nothing is invented - chosen to minimise the perceptual error
+# (CIELAB dE) summed over every pixel of every used combo. This replaced an
+# unweighted median cut that turned the grey metal sprites yellow/blue, the
+# Solvalou's blue teal, and left 4 sprite slots unused.
 
-def quantize_bg_preserve_gray(colors, total, gray_slots=4):
-    """Like quantize_colors, but reserves a small neutral gray ramp so grays
-    don't get median-cut-merged into nearby browns. Plain quantization folded the
-    rocky-coastline grays (109,109,109)->(146,109,73) and (73,73,73)->(73,73,36),
-    turning the gray cliffs brown; reserving the ramp keeps them gray."""
-    colors = set(colors)
-    grays = {c for c in colors if _is_gray(c)}
-    non = colors - grays
-    gmapping = quantize_colors(grays, min(gray_slots, len(grays))) if grays else {}
-    n_gray = len(set(gmapping.values()))
-    nmapping = quantize_colors(non, max(1, total - n_gray)) if non else {}
-    out = {}
-    out.update(nmapping)
-    out.update(gmapping)                    # grays win (the sets are disjoint)
-    return out
+def _srgb_lin(u):
+    u /= 255.0
+    return ((u + 0.055) / 1.055) ** 2.4 if u > 0.04045 else u / 12.92
+
+def rgb_to_lab(c):
+    r, g, b = (_srgb_lin(v) for v in c)
+    x = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047
+    y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    z = (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883
+    f = lambda t: t ** (1 / 3) if t > 0.008856 else 7.787 * t + 16 / 116
+    fx, fy, fz = f(x), f(y), f(z)
+    return (116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz))
+
+_lab_cache = {}
+def lab_dist(a, b):
+    key = (a, b)
+    d = _lab_cache.get(key)
+    if d is None:
+        la, lb = rgb_to_lab(a), rgb_to_lab(b)
+        d = sum((x - y) ** 2 for x, y in zip(la, lb)) ** 0.5
+        _lab_cache[key] = d
+    return d
+
+def nearest(col, cols):
+    return min(cols, key=lambda p: (lab_dist(col, p), p))
+
+def hist_err(hist, cols):
+    if not hist:
+        return 0.0
+    if not cols:
+        return float("inf")
+    return sum(n * min(lab_dist(c, p) for p in cols) for c, n in hist.items())
+
+def choose_colours(hist, k=15, fixed=()):
+    """weighted k-medoids: <= k colours, all taken from the histogram itself;
+    the colours in `fixed` are always kept"""
+    cands = sorted(hist)
+    cols = list(fixed)
+    while len(cols) < min(k, len(cands)):
+        cols.append(min((c for c in cands if c not in cols),
+                        key=lambda c: (hist_err(hist, cols + [c]), c)))
+    improved = True
+    while improved:
+        improved = False
+        base = hist_err(hist, cols)
+        for i in range(len(fixed), len(cols)):
+            for c in cands:
+                if c in cols:
+                    continue
+                trial = cols[:i] + [c] + cols[i + 1:]
+                e = hist_err(hist, trial)
+                if e < base - 1e-9:
+                    cols, base, improved = trial, e, True
+    return sorted(cols)
+
+def optimise_palettes(items, n_lines=3, restarts=16, iters=16, caps=None):
+    """items: list of (histogram, allowed_lines). Alternates between choosing
+    each line's colours (at most caps[i] each) and moving every item to its best
+    allowed line, from several deterministic random starts.
+    Returns (lines, assignment)."""
+    caps = caps or [15] * n_lines
+    import random
+    best = None
+    for seed in range(restarts):
+        rnd = random.Random(seed)
+        asg = [rnd.choice(allowed) for _, allowed in items]
+        lines = None
+        for _ in range(iters):
+            hists = [collections.Counter() for _ in range(n_lines)]
+            for (hist, _), a in zip(items, asg):
+                hists[a].update(hist)
+            lines = [choose_colours(h, caps[i]) for i, h in enumerate(hists)]
+            new = [min(allowed, key=lambda i: (hist_err(hist, lines[i]), i))
+                   for hist, allowed in items]
+            if new == asg:
+                break
+            asg = new
+        total = sum(hist_err(h, lines[a]) for (h, _), a in zip(items, asg))
+        if best is None or total < best[0]:
+            best = (total, lines, asg)
+    return best[1], best[2]
 
 # ---------------- pattern helpers ----------------
 
@@ -171,8 +245,6 @@ def main():
                 game_colors.update(baked)
 
     black = (0, 0, 0)
-    gmap = quantize_bg_preserve_gray(game_colors - {black}, 15)
-    gmap[black] = black
     tmap = quantize_colors(title_colors - {black}, 15)
     tmap[black] = black
 
@@ -185,9 +257,7 @@ def main():
             slot[c] = i
         return slot, [black] + cols + [black] * (15 - len(cols))
 
-    gslot, gpal = build_pal(gmap)
     tslot, tpal = build_pal(tmap)
-    report.append(f"bg game colors {len(gpal)} (quantized from {len(game_colors)})")
     report.append(f"bg title colors (from {len(title_colors)})")
 
     def dedup_patterns(combos, cmap, slot):
@@ -205,10 +275,7 @@ def main():
             combo_entries[(tile, clut)] = (pid, hf, vf)
         return patterns, combo_entries
 
-    g_patterns, g_entries = dedup_patterns(game_combos, gmap, gslot)
     t_patterns, t_entries = dedup_patterns(title_combos, tmap, tslot)
-    report.append(f"bg game: {len(game_combos)} combos -> {len(g_patterns)} patterns "
-                  f"({len(g_patterns)*32} bytes)")
     report.append(f"bg title: {len(title_combos)} combos -> {len(t_patterns)} patterns "
                   f"({len(t_patterns)*32} bytes)")
 
@@ -229,53 +296,128 @@ def main():
             sp_combos.append((idx, clut, baked))
             clut_cols[clut].update(c for c in baked if c != TRANSPARENT)
 
-    def greedy_split(cmap, cap=15):
-        bins = [set(), set()]
-        assign = {}
-        for clut, cols in sorted(clut_cols.items(), key=lambda kv: -len(kv[1])):
-            mapped = {cmap[c] for c in cols}
-            for i in (0, 1):
-                if len(bins[i] | mapped) <= cap:
-                    bins[i] |= mapped
-                    assign[clut] = i
-                    break
-            else:
-                return None, None
-        return bins, assign
+    # ---------- Andor Genesis glow: one CRAM entry instead of frame swaps ----------
+    # The core cycles andor_genesis_colour through cluts 2,3,4,5,6,5,4,3 every
+    # 8 frames (cycle_andor_genesis_colour, xevious_main.68k). Those cluts differ
+    # in ONE pixel value (a red that pulses down to black); as separate frames the
+    # Andor re-uploaded ~27 frames per step, flooding the VRAM sprite pool and the
+    # vblank DMA. Its frames now map that value to PAL3 slot 15 and the vblank
+    # writes the current red there (md_andor_glow): one frame set, no uploads.
+    ANDOR_CYCLE = (2, 3, 4, 5, 6)
+    glow_values = [v for v in range(len(sprite_cluts[ANDOR_CYCLE[0]]))
+                   if len({sprite_cluts[c][v] for c in ANDOR_CYCLE}) > 1]
+    assert len(glow_values) == 1, glow_values
+    GLOW_VALUE = glow_values[0]
+    GLOW_SLOT = 15                      # PAL3 slot 15 (CRAM entry 63)
+    andor_codes = {idx for idx, cl in sprite_usage.items()
+                   if idx < len(sprites) and set(ANDOR_CYCLE) <= set(cl)}
+    GLOW = ("glow",)
 
-    all_sp_colors = set().union(*clut_cols.values())
-    for target in range(30, 19, -1):
-        smap = quantize_colors(all_sp_colors, target)
-        bins, clut_pal = greedy_split(smap)
-        if bins is not None:
-            break
-    assert bins is not None, "sprite palette split failed at 20 colors"
-    report.append(f"sprites: {len(all_sp_colors)} colors -> {target} quantized, "
-                  f"split {len(bins[0])}/{len(bins[1])}")
+    def is_glow(idx, clut):
+        return idx in andor_codes and clut in ANDOR_CYCLE
+
+    def bake_md(idx, clut, baked):
+        if not is_glow(idx, clut):
+            return baked
+        return tuple(GLOW if p == GLOW_VALUE else c for p, c in zip(sprites[idx], baked))
+
+    glow_rgb = [md_round(palette[sprite_cluts[c][GLOW_VALUE]]) for c in ANDOR_CYCLE]
+    report.append(f"Andor glow: {len(andor_codes)} sprite codes x cluts {ANDOR_CYCLE}, "
+                  f"value {GLOW_VALUE} -> PAL3 slot {GLOW_SLOT}")
+
+    # ---------- joint palette optimisation (game bg + sprites) ----------
+    def hist_of(pixels, drop):
+        h = collections.Counter(pixels)
+        for d in drop:
+            h.pop(d, None)
+        return h
+
+    # line index 0/1/2 = PAL1/PAL2/PAL3. bg black is slot 0 (backdrop) in every
+    # line; sprite black is an opaque colour and needs a slot.
+    items, item_keys = [], []
+    for tile, clut, baked in game_combos:
+        items.append((hist_of(baked, (black,)), (0, 1, 2)))
+        item_keys.append(("bg", (tile, clut)))
+    for clut in sorted(clut_cols):
+        h = collections.Counter()
+        for idx, c2, baked in sp_combos:
+            if c2 == clut and not is_glow(idx, c2):
+                h.update(px for px in baked if px != TRANSPARENT)
+        if h:
+            items.append((h, (1, 2)))
+            item_keys.append(("sp", clut))
+    hg = collections.Counter()            # the Andor's glow frames: PAL3 only
+    for idx, clut, baked in sp_combos:
+        if is_glow(idx, clut):
+            hg.update(px for px in bake_md(idx, clut, baked) if px not in (TRANSPARENT, GLOW))
+    items.append((hg, (2,)))
+    item_keys.append(("sp-glow", None))
+    lines, line_of = optimise_palettes(items, caps=(15, 15, 14))
+    bg_line = {k: a for (kind, k), a in zip(item_keys, line_of) if kind == "bg"}
+    clut_pal = {k: a - 1 for (kind, k), a in zip(item_keys, line_of) if kind == "sp"}
+
+    def err_report(*kinds):
+        tot = sum(hist_err(h, lines[a]) for (h, _), (k2, _), a
+                  in zip(items, item_keys, line_of) if k2 in kinds)
+        px = sum(sum(h.values()) for (h, _), (k2, _) in zip(items, item_keys) if k2 in kinds)
+        return tot / max(1, px)
+    report.append("palettes: game bg mean dE %.2f, sprites mean dE %.2f; "
+                  "bg combos per line PAL1/2/3 = %s" % (
+                      err_report("bg"), err_report("sp", "sp-glow"),
+                      "/".join(str(sum(1 for a in bg_line.values() if a == i))
+                               for i in range(3))))
+
+    # PAL1: bg only (slot 0 = backdrop black)
+    gslot = {black: 0}
+    for i, c in enumerate(lines[0], start=1):
+        gslot[c] = i
+    gpal = [black] + lines[0] + [black] * (15 - len(lines[0]))
 
     def build_sp_pal(cols):
         # slot 0 is the hardware-transparent entry, colours start at slot 1, so
         # the emitted palette MUST lead with black -> 16 words total. Without it
         # every slot is off by one (and PAL3 lands a CRAM entry early), which
         # turns e.g. the silver Toroid ring red. (Mirrors build_pal for bg.)
-        cols = sorted(cols)
         slot = {}
         for i, c in enumerate(cols, start=1):
             slot[c] = i
-        return slot, [black] + cols + [black] * (15 - len(cols))
+        return slot, [black] + list(cols) + [black] * (15 - len(cols))
 
     sslot = [None, None]
     spal = [None, None]
-    sslot[0], spal[0] = build_sp_pal(bins[0])
-    sslot[1], spal[1] = build_sp_pal(bins[1])
+    sslot[0], spal[0] = build_sp_pal(lines[1])
+    sslot[1], spal[1] = build_sp_pal(lines[2])
+    assert len(lines[2]) <= GLOW_SLOT - 1
+    spal[1][GLOW_SLOT] = glow_rgb[0]       # boot value; md_andor_glow rewrites it
+    line_slot = [gslot, sslot[0], sslot[1]]
+
+    # game bg patterns: dedup per (line, canonical pixels)
+    g_patterns, g_entries, g_ids = [], {}, {}
+    for tile, clut, baked in game_combos:
+        a = bg_line[(tile, clut)]
+        slots = tuple(0 if c == black else line_slot[a][nearest(c, lines[a])]
+                      for c in baked)
+        can, hf, vf = canon(slots, 8, 8)
+        pid = g_ids.get(can)
+        if pid is None:
+            pid = len(g_patterns)
+            g_ids[can] = pid
+            g_patterns.append(tile_4bpp(can))
+        g_entries[(tile, clut)] = (pid, a + 1, hf, vf)
+    report.append(f"bg game: {len(game_combos)} combos -> {len(g_patterns)} patterns "
+                  f"({len(g_patterns)*32} bytes)")
 
     frames = []
     frames32x = []          # parallel to frames (same fid): 8bpp full arcade colour
     frame_ids = {}
     sp_entries = {}
+    extras32x, extra_ids32x, sp_entries32x = [], {}, {}
     for idx, clut, baked in sp_combos:
-        pal = clut_pal[clut]
-        slots = tuple(0 if c == TRANSPARENT else sslot[pal][smap[c]] for c in baked)
+        glow = is_glow(idx, clut)
+        pal = 1 if glow else clut_pal.get(clut, 0)   # all-transparent cluts: any line
+        slots = tuple(0 if c == TRANSPARENT else GLOW_SLOT if c == GLOW
+                      else sslot[pal][nearest(c, lines[pal + 1])]
+                      for c in bake_md(idx, clut, baked))
         can, hf, vf = canon(slots, 16, 16)
         key = (pal, can)
         fid = frame_ids.get(key)
@@ -294,6 +436,24 @@ def main():
                 arc = list(flip_v(arc, 16, 16))
             frames32x.append(bytes(arc))
         sp_entries[(idx, clut)] = (fid, pal, hf, vf)
+        if glow:
+            # 32X: no VRAM streaming there, so keep one frame per clut with the
+            # exact arcade colours (its own combo table, extra frame ids)
+            cl = sprite_cluts[clut]
+            arc = [0 if cl[p] >= 128 else cl[p] + 1 for p in sprites[idx]]
+            if hf:
+                arc = list(flip_h(arc, 16, 16))
+            if vf:
+                arc = list(flip_v(arc, 16, 16))
+            k = bytes(arc)
+            x = extra_ids32x.get(k)
+            if x is None:
+                x = len(extras32x)
+                extra_ids32x[k] = x
+                extras32x.append(k)
+            sp_entries32x[(idx, clut)] = (("x", x), pal, hf, vf)
+        else:
+            sp_entries32x[(idx, clut)] = (fid, pal, hf, vf)
     report.append(f"sprites: {len(sp_combos)} combos -> {len(frames)} frames "
                   f"({len(frames)*128} bytes)")
 
@@ -308,10 +468,10 @@ def main():
         with open(os.path.join(sega_dir, "gfx_32x_palette.bin"), "wb") as f:
             f.write(bytes(pal32x))
         with open(os.path.join(sega_dir, "gfx_32x_sprites.bin"), "wb") as f:
-            f.write(b"".join(frames32x))
+            f.write(b"".join(frames32x) + b"".join(extras32x))
         with open(os.path.join(sega_dir, "gfx_32x_data.s"), "w") as f:
             f.write("! generated by assets/megadrive/convert_graphics_md.py - DO NOT EDIT\n")
-            f.write(f"! {len(palette)} arcade colours, {len(frames32x)} sprite frames"
+            f.write(f"! {len(palette)} arcade colours, {len(frames32x) + len(extras32x)} sprite frames"
                     " (8bpp, numbered by MD frame id)\n\n")
             f.write("    .global _gfx_32x_palette\n")
             f.write("    .global _gfx_32x_sprites\n")
@@ -319,17 +479,33 @@ def main():
             f.write("    .section .rodata\n\n")
             f.write("    .align 2\n_gfx_32x_palette:\n    .incbin \"src/gfx_32x_palette.bin\"\n\n")
             f.write("    .align 2\n_gfx_32x_sprites:\n    .incbin \"src/gfx_32x_sprites.bin\"\n\n")
-            f.write("    .align 2\n_gfx_32x_nframes:\n    .long " + str(len(frames32x)) + "\n")
-        report.append(f"32X: {len(frames32x)} frames ({len(frames32x)*256} bytes), "
+            f.write("    .align 2\n_gfx_32x_nframes:\n    .long " + str(len(frames32x) + len(extras32x)) + "\n")
+        report.append(f"32X: {len(frames32x) + len(extras32x)} frames "
+                      f"({(len(frames32x) + len(extras32x))*256} bytes), "
                       f"{len(palette)}-colour palette")
 
     # ---------- fg ----------
     # 6-bit colour indexes the arcade palette directly
     fg_colors = [md_round(palette[c & 0x7F]) if (c & 0x7F) < len(palette) else black
                  for c in range(64)]
-    fmap = quantize_colors(set(fg_colors) - {black}, 14)
+    # 54 colours into 14 slots. Only a few colour codes ever reach the screen:
+    # FG_SHOWN_CODES were read from fg_colorram on ares-for-ai over 7,000
+    # frames of attract (title, hi-scores, demo) plus a game start, and 61 is
+    # the HUD white (drawn by md_hud_render, not the fg layer). Those keep their
+    # exact arcade colours; the 3 slots left go to the other codes by
+    # perceptual k-medoids. The median cut this replaces turned the HUD red
+    # (38) dark, its white into a pale yellow and the yellow logo (54) orange.
+    FG_SHOWN_CODES = (54, 9, 38, 55, 53, 46, 49, 21, 6, 42, 61)
+    shown = []
+    for k in FG_SHOWN_CODES:
+        if fg_colors[k] != black and fg_colors[k] not in shown:
+            shown.append(fg_colors[k])
+    assert len(shown) <= 14
+    fhist = collections.Counter(c for c in fg_colors if c != black)
+    fcols = choose_colours(fhist, 14, fixed=tuple(shown))
+    fmap = {c: nearest(c, fcols) for c in set(fg_colors) - {black}}
     fmap[black] = black
-    fcols = sorted(set(fmap.values()) - {black})
+    fcols = sorted(fcols)
     fslot = {black: 15}                  # black text gets the last slot
     for i, c in enumerate(fcols, start=1):
         fslot[c] = i
@@ -364,23 +540,36 @@ def main():
 
     # ---------- combo tables ----------
     bg_combo = bytearray(2 * 65536)
-    for (tile, clut), (pid, hf, vf) in g_entries.items():
-        word = 0x8000 | (vf << 12) | (hf << 11) | (BG_BASE_TILE + pid)
+    for (tile, clut), (pid, line, hf, vf) in g_entries.items():
+        word = 0x8000 | (line << 13) | (vf << 12) | (hf << 11) | (BG_BASE_TILE + pid)
         idx = (clut << 9) | tile
         bg_combo[idx * 2] = word >> 8
         bg_combo[idx * 2 + 1] = word & 0xFF
     for (tile, clut), (pid, hf, vf) in t_entries.items():
-        word = 0x8000 | (vf << 12) | (hf << 11) | (POOL_BASE_TILE + pid)
+        word = 0x8000 | (1 << 13) | (vf << 12) | (hf << 11) | (POOL_BASE_TILE + pid)
         idx = (clut << 9) | tile
         bg_combo[idx * 2] = word >> 8
         bg_combo[idx * 2 + 1] = word & 0xFF
 
-    sp_combo = bytearray(b"\xFF" * (2 * 65536))
+    # Only cluts below SP_COMBO_CLUTS are stored (the highest used is 54); the
+    # 68000 lookup treats any higher clut as unused. Keeps the MD ROM in 1 MB.
+    SP_COMBO_CLUTS = 64
+    assert all(clut < SP_COMBO_CLUTS for (_, clut) in sp_entries), "raise SP_COMBO_CLUTS"
+    sp_combo = bytearray(b"\xFF" * (2 * 512 * SP_COMBO_CLUTS))
     for (idx, clut), (fid, pal, hf, vf) in sp_entries.items():
         word = (vf << 15) | (hf << 14) | (pal << 13) | fid
         i = (clut << 9) | idx
         sp_combo[i * 2] = word >> 8
         sp_combo[i * 2 + 1] = word & 0xFF
+    sp_combo32x = bytearray(b"\xFF" * (2 * 512 * SP_COMBO_CLUTS))
+    for (idx, clut), (fid, pal, hf, vf) in sp_entries32x.items():
+        if isinstance(fid, tuple):
+            fid = len(frames) + fid[1]
+        assert fid < 0x800, "32X frame id overflows the 11-bit tile field"
+        word = (vf << 15) | (hf << 14) | (pal << 13) | fid
+        i = (clut << 9) | idx
+        sp_combo32x[i * 2] = word >> 8
+        sp_combo32x[i * 2 + 1] = word & 0xFF
 
     # ---------- write outputs ----------
     def wbin(name, data):
@@ -392,6 +581,7 @@ def main():
     wbin("gfx_bg_combo.bin", bg_combo)
     wbin("gfx_sprite_frames.bin", b"".join(frames))
     wbin("gfx_sprite_combo.bin", sp_combo)
+    wbin("gfx_sprite_combo_32x.bin", sp_combo32x)
     wbin("gfx_fg_chars.bin", fg_bits)
     wbin("gfx_fg_color_map.bin", fg_color_map)
 
@@ -534,13 +724,18 @@ def main():
         f.write(f"    .equ GFX_POOL_FRAMES, {pool_tiles // 4}\n")
         f.write(f"    .equ GFX_N_TITLE, {len(t_patterns)}\n")
         f.write(f"    .equ GFX_N_FRAMES, {len(frames)}\n")
+        f.write(f"    .equ GFX_SP_COMBO_CLUTS, {SP_COMBO_CLUTS}\n")
+        f.write(f"    .equ GFX_GLOW_FIRST, {ANDOR_CYCLE[0]}\n")
+        f.write(f"    .equ GFX_GLOW_N, {len(ANDOR_CYCLE)}\n")
+        f.write(f"    .equ GFX_GLOW_CRAM, {48 + GLOW_SLOT}\n")
         f.write(f"    .equ GFX_FG_CACHE_BASE, {FG_CACHE_BASE}\n")
         f.write(f"    .equ GFX_FG_CACHE_TILES, {FG_CACHE_TILES}\n")
         f.write(f"    .equ GFX_EGG_NTILES, {len(egg_tiles)}\n\n")
         for sym in ("gfx_palettes_game", "gfx_palette_title", "gfx_bg_combo_tbl",
                     "gfx_bg_patterns", "gfx_title_patterns", "gfx_sprite_combo_tbl",
                     "gfx_sprite_frames", "gfx_fg_chars", "gfx_fg_color_map",
-                    "gfx_egg_palette0", "gfx_egg_palette1", "gfx_egg_tiles", "gfx_egg_nt"):
+                    "gfx_egg_palette0", "gfx_egg_palette1", "gfx_egg_tiles", "gfx_egg_nt",
+                    "gfx_andor_glow"):
             f.write(f"    .global {sym}\n")
         f.write("\n    .section .rodata\n\n    .align 2\n")
         f.write("gfx_palettes_game:\n")
@@ -554,6 +749,12 @@ def main():
         f.write("    .align 2\ngfx_bg_patterns:\n    .incbin \"gfx_bg_patterns.bin\"\n")
         f.write("    .align 2\ngfx_title_patterns:\n    .incbin \"gfx_title_patterns.bin\"\n")
         f.write("    .align 2\ngfx_sprite_combo_tbl:\n    .incbin \"gfx_sprite_combo.bin\"\n")
+        f.write("    .ifdef __sega32x__\n    .global gfx_sprite_combo_tbl_32x\n"
+                "    .align 2\ngfx_sprite_combo_tbl_32x:\n    .incbin \"gfx_sprite_combo_32x.bin\"\n"
+                "    .endif\n")
+        f.write("    .align 2\ngfx_andor_glow:\n    .word "
+                + ",".join(f"0x{md_cram(c):04X}" for c in glow_rgb)
+                + "   | PAL3 slot 15 per andor_genesis_colour 2..6\n")
         # 128-byte alignment: frame DMA must not cross a 128KB source boundary
         f.write("    .balign 128\ngfx_sprite_frames:\n    .incbin \"gfx_sprite_frames.bin\"\n")
         f.write("    .align 2\ngfx_fg_chars:\n    .incbin \"gfx_fg_chars.bin\"\n")

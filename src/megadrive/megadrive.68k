@@ -76,7 +76,7 @@
 * overflow tiles live at the tail of the sprite pool, PAST the panel glyphs
 * and the sprite streamer's reach (SPR_SLOTS stops at PANEL_TILE), so they
 * are safe in every mode - the cache uses them unconditionally.
-    .equ    FG_OVF_SLOTS,   96
+    .equ    FG_OVF_SLOTS,   95                  | (attract peak: 115 of 159 live)
     .equ    FG_TOTAL_SLOTS, GFX_FG_CACHE_TILES+FG_OVF_SLOTS
     .equ    FG_OVF_TILE,    GFX_POOL_BASE_TILE+GFX_POOL_TILES-FG_OVF_SLOTS
 * the title logo's flashing metallic face renders into this fixed slot,
@@ -85,7 +85,7 @@
     .equ    LOGO_FACE_SLOT, 12
 * panel glyphs: pre-rendered opaque tiles, independent of the fg cache;
 * placed just below the overflow region at the pool tail
-    .equ    PANEL_GLYPHS,   23
+    .equ    PANEL_GLYPHS,   25
     .equ    PANEL_TILE,     FG_OVF_TILE-PANEL_GLYPHS
 * the title logo's bg patterns are uploaded over the bottom of the sprite pool
 * (enter_title_mode); reserve that many slots so the title sparkle sprite cannot
@@ -106,6 +106,8 @@
     .equ    PG_S,           20
     .equ    PG_O,           21
     .equ    PG_E,           22
+    .equ    PG_1R,          23                  | red 1 / 2: the "1UP" "2UP" labels
+    .equ    PG_2R,          24
 * panel text colours (arcade fg colour codes 0-63)
     .equ    PCOL_TEXT,      61                  | white
     .equ    PCOL_LABEL,     38                  | red
@@ -274,9 +276,14 @@ md_platform_init:
     cmpi.w  #HUD_CELLS,d7
     blt.b   10b
 
-* SAT shadow static fields: 2x2 size, link chain, hidden positions
-    lea     md_sat_shadow,a0
-    moveq   #0,d0
+* SAT shadow static fields: 2x2 size, link chain, hidden positions - in both
+* buffers (the sprite build fills the back one, the vblank shows the front one)
+    lea     md_sat_buf0,a0
+    move.l  a0,(md_sat_front)
+    lea     md_sat_buf1,a1
+    move.l  a1,(md_sat_back)
+    moveq   #2-1,d2
+7:  moveq   #0,d0
 8:  clr.w   (a0)+                               | Y = 0 (hidden)
     addq.w  #1,d0
     move.w  d0,d1
@@ -289,6 +296,8 @@ md_platform_init:
     move.w  #1,(a0)+                            | X = 1
     cmpi.w  #80,d0
     blt.b   8b
+    lea     md_sat_buf1,a0
+    dbf     d2,7b
 
 * sprite frame residency: empty
     bsr     md_spr_invalidate
@@ -389,11 +398,42 @@ md_boot_splash:
     .endif
 
     .ifndef __sega32x__
+* Andor Genesis glow: the core pulses andor_genesis_colour through cluts 2-6,
+* which differ in one colour only; the converter maps that colour of the
+* Andor's frames to CRAM entry GFX_GLOW_CRAM, rewritten here every vblank.
+md_andor_glow:
+    moveq   #0,d0
+    move.b  (andor_genesis_colour),d0
+    subq.w  #GFX_GLOW_FIRST,d0
+    cmpi.w  #GFX_GLOW_N-1,d0
+    bhi.b   9f                                  | not cycling: entry unused
+    add.w   d0,d0
+    lea     gfx_andor_glow,a0
+    move.w  (a0,d0.w),d0
+    VDP_W_CRAM (GFX_GLOW_CRAM*2)
+    move.w  d0,(VDP_DATA)
+9:  rts
+
 * upload freshly requested sprite frames, then the sprite table (called at
 * vblank entry - see md_vblank)
+    .equ    SPR_DMA_BUDGET, 12                  | sprite frames uploaded per vblank (~21 lines)
 md_sprite_dma:
-    move.w  (md_q_count),d7
-    beq.b   sat_dma
+* Only the uploads of PUBLISHED builds go: a build still in progress may
+* re-use a slot that the displayed SAT shows, so its uploads wait until that
+* build is published (os_hide_done sets md_q_ready).
+* At most SPR_DMA_BUDGET frames go per vblank. Each costs ~1.75 lines of
+* vblank DMA (measured on ares), so the 20-25 frames the Andor Genesis can
+* request at once ran 40-75 lines into the display: the new SAT landed late
+* and the top of the screen showed the old SAT over slots already holding new
+* frames (a garbled Andor for one frame). When the budget cuts the uploads
+* short, the SAT stays as it is until the published build's frames are all
+* in; spr_resolve_frame never hands out a slot the displayed SAT still uses.
+    move.w  (md_q_ready),d6
+    cmpi.w  #SPR_DMA_BUDGET,d6
+    bls.b   0f
+    moveq   #SPR_DMA_BUDGET,d6                  | the rest waits for the next vblank
+0:  move.w  d6,d7
+    beq.b   q_keep
     subq.w  #1,d7
     lea     md_q,a1
 q_loop:
@@ -408,12 +448,30 @@ q_loop:
     moveq   #64,d2
     bsr     md_dma
     dbf     d7,q_loop
-    clr.w   (md_q_count)
+q_keep:
+    sub.w   d6,(md_q_ready)                     | uploaded entries leave the queue
+    move.w  (md_q_count),d7
+    sub.w   d6,d7
+    move.w  d7,(md_q_count)
+    beq.b   q_done
+    move.w  d6,d0
+    beq.b   q_done                              | nothing uploaded: already in place
+    lsl.w   #2,d0
+    lea     md_q,a0
+    lea     (a0,d0.w),a1
+    subq.w  #1,d7
+1:  move.l  (a1)+,(a0)+
+    dbf     d7,1b
+q_done:
+    tst.w   (md_q_ready)
+    bne.b   9f                                  | frames still missing: keep the old SAT
 sat_dma:
-    move.l  #md_sat_shadow,d0
+    move.w  (md_front_stamp),(md_vram_stamp)
+    move.l  (md_sat_front),d0
     move.w  #VRAM_SAT,d1
     move.w  #320,d2
     bra     md_dma
+9:  rts
     .endif
 
 * DMA d2.w words from 68K address d0.l to VRAM address d1.w
@@ -496,6 +554,7 @@ md_vblank:
     tst.b   (md_opt_state)
     bne.b   7f
     bsr     md_sprite_dma
+    bsr     md_andor_glow
 7:
     .endif
     bsr     md_read_pads
@@ -544,6 +603,7 @@ md_vblank:
 * per-scanline limit). The MD VRAM SAT stays cleared, so no MD sprites show.
 * (the HUD display list was already built by md_hud_frame at handler entry)
     clr.w   (md_q_count)                        | drop the VRAM-streaming queue
+    clr.w   (md_q_ready)
     tst.b   (md_boot_done)
     bne.b   0f
     clr.w   (md_dl_count)                       | display held: no sprites either
@@ -728,12 +788,12 @@ md_egg_enter:
     VDP_W_VSRAM 0                               | both planes' vscroll = 0
     move.w  #0,(VDP_DATA)
     move.w  #0,(VDP_DATA)
-    lea     md_sat_shadow,a0                   | hide sprites: zero only the Y of each
+    movea.l (md_sat_front),a0                  | hide sprites: zero only the Y of each
     move.w  #80-1,d7                           | entry, NOT the static size/link fields
 5:  clr.w   (a0)                               | (zeroing those breaks the SAT link
     lea     (8,a0),a0                          | chain -> every sprite vanishes in the
     dbf     d7,5b                              | next game)
-    move.l  #md_sat_shadow,d0
+    move.l  (md_sat_front),d0
     move.w  #VRAM_SAT,d1
     move.w  #320,d2
     bsr     md_dma
@@ -752,11 +812,31 @@ md_egg_exit:
 1:  move.w  (a0)+,(VDP_DATA)
     dbf     d7,1b
     move.w  #VDPR17,(VDP_CTRL)                 | re-enable the HUD window
+    bsr     md_fg_ovf_invalidate               | egg tiles overwrote the fg overflow glyphs
     bsr     md_redraw_all                      | rebuild plane A/B from the core shadows
     move.w  #VDPR01_ON,(VDP_CTRL)
     clr.b   (md_egg_state)
     clr.b   (md_konami_step)
     bra     md_egg_done
+
+* The egg image (GFX_EGG_NTILES from the pool base) runs into the fg cache
+* overflow tiles at the pool tail (FG_OVF_TILE). Forget every overflow slot,
+* so the redraw renders those glyphs again instead of showing egg tiles
+* ("PLAYER ONE" came out as ".LAYE_ ONE" after Start on the egg screen).
+* The cells still counted against the old slots are released as md_redraw_all
+* re-points them.
+md_fg_ovf_invalidate:
+    lea     md_fg_slot_key+GFX_FG_CACHE_TILES*2,a1
+    lea     md_fg_key_slot,a0
+    move.w  #FG_OVF_SLOTS-1,d7
+1:  move.w  (a1),d0
+    cmpi.w  #0xFFFF,d0
+    beq.b   2f
+    clr.b   (a0,d0.w)                          | key -> no slot
+    move.w  #0xFFFF,(a1)                       | slot -> no key
+2:  addq.l  #2,a1
+    dbf     d7,1b
+    rts
 
 * rebuild both nametables from the (frozen, intact) core shadows
 md_redraw_all:
@@ -901,12 +981,12 @@ mo_nav:
 md_opt_enter:
     clr.b   (md_opt_cursor)
 * hide the sprites: zero only the SAT-shadow Ys (like the egg) and flush
-    lea     md_sat_shadow,a0
+    movea.l (md_sat_front),a0
     move.w  #80-1,d7
 1:  clr.w   (a0)
     lea     (8,a0),a0
     dbf     d7,1b
-    move.l  #md_sat_shadow,d0
+    move.l  (md_sat_front),d0
     move.w  #VRAM_SAT,d1
     move.w  #320,d2
     bsr     md_dma
@@ -1236,6 +1316,9 @@ md_spr_invalidate:
 3:  clr.w   (a0)+
     dbf     d7,3b
     clr.w   (md_q_count)
+    clr.w   (md_q_ready)
+    move.w  (md_frame_stamp),(md_vram_stamp)    | no SAT slot to protect
+    move.w  (md_frame_stamp),(md_front_stamp)
     movem.l (a7)+,d7/a0
     rts
 
@@ -1321,6 +1404,7 @@ panel_glyph_tbl:
     .byte   CH_SHIP,PCOL_ICON
     .byte   CH_SPACE,PCOL_TEXT                  | solid black
     .byte   0x10,PCOL_LABEL, 0x1C,PCOL_LABEL, 0x18,PCOL_LABEL, 0x0E,PCOL_LABEL  | 19-22: G,S,O,E
+    .byte   0x01,PCOL_LABEL, 0x02,PCOL_LABEL    | 23-24: red 1, 2
     .align 2
 
 md_panel_init:
@@ -1744,14 +1828,27 @@ md_hud_render:
 	lea	md_hud_want,a1
 1:	move.w	(a0)+,d1	| fb_x
 	move.w	(a0)+,d2	| fb_y
-	move.w	(a0)+,d0	| colour<<8 : char (colour unused on MD:
-	andi.w	#0x00FF,d0	|  the glyph tiles have baked-in colours)
+	move.w	(a0)+,d0	| colour<<8 : char (the glyph tiles
+	move.w	d0,d3	|  have baked-in colours)
+	andi.w	#0x00FF,d0
 	cmpi.w	#0x26,d0
 	bcc.b	8f
 	move.b	(a2,d0.w),d0
 	cmpi.b	#0xFF,d0
 	beq.b	8f
 	andi.w	#0x00FF,d0
+* digits are white glyphs; the red label row's "1UP"/"2UP" has red ones
+	lsr.w	#8,d3
+	cmpi.b	#HCOL_LABEL,d3
+	bne.b	4f
+	cmpi.w	#1,d0
+	bne.b	5f
+	moveq	#PG_1R,d0
+	bra.b	4f
+5:	cmpi.w	#2,d0
+	bne.b	4f
+	moveq	#PG_2R,d0
+4:
 	addi.w	#PANEL_TILE,d0
 	ori.w	#0x8000,d0	| priority, PAL0
 	lsr.w	#3,d2	| screen row: 0,1 = score strip, 27 = lives row
@@ -2150,8 +2247,8 @@ bg_write:
     beq.b   5f
     bset    #12,d5
 5:  eor.w   d5,d4
-    andi.w  #0x1FFF,d4
-    ori.w   #0x2000,d4                          | PAL1
+    andi.w  #0x7FFF,d4                          | palette line comes from the combo
+                                                | (game tiles PAL1-3, title PAL1)
     * compute plane B VDP command from the arcade offset (no cached table):
     * bg row = offset&0x3F, md col = MD_LEFT_COL + ((29 - offset>>6) & 31)
     move.w  d0,d2
@@ -2220,8 +2317,12 @@ osd_update_sprite_shadow:
 * pool used to starve at 16 while the 9 Andor-Genesis panels (= 36 hw sprites)
 * needed far more, dropping quadrants and flickering as the set varied per frame.
     lea     sprite_shadow_msb+63*2,a2           | hitbox shadow for obj 63 (per-object, descend)
-    lea     md_sat_shadow,a3                    | SAT write pointer: pack forward from entry 0
-    lea     md_sat_shadow+SPR_CAP*8,a4          | one past the last SAT entry (capacity cap)
+* Build into the BACK buffer and publish it only when complete (os_hide_done).
+* When the core runs long (the Andor Genesis) the vblank lands in the middle of
+* this build ~2 frames in 3; it used to DMA a half-written SAT - Andor panels
+* at old and new positions, frames mid-eviction - which is the "flicker" there.
+    movea.l (md_sat_back),a3                    | SAT write pointer: pack forward from entry 0
+    lea     (SPR_CAP*8,a3),a4                   | one past the last SAT entry (capacity cap)
     lea     (63*_OBJSIZE,a5),a5                 | caller passes obj 0; start at obj 63
     moveq   #64-1,d7
 obj_loop:
@@ -2318,6 +2419,15 @@ os_hide_rest:
     lea     (8,a3),a3
     bra.b   os_hide_rest
 os_hide_done:
+    * publish: swap front/back atomically with respect to the vblank
+    move.w  sr,-(a7)
+    move    #0x2700,sr
+    move.l  (md_sat_front),d0
+    move.l  (md_sat_back),(md_sat_front)
+    move.l  d0,(md_sat_back)
+    move.w  (md_q_count),(md_q_ready)           | its frame uploads go with it
+    move.w  (md_frame_stamp),(md_front_stamp)
+    move.w  (a7)+,sr
     movem.l (a7)+,d0-d7/a0-a6
     rts
 
@@ -2408,7 +2518,11 @@ spr_emit:
     blt     emit_hide
     cmpi.w  #384,d1
     bgt     emit_hide
-    * combo lookup: descriptor = tbl[(clut<<9 | code)*2]
+    * combo lookup: descriptor = tbl[(clut<<9 | code)*2]. The table stops at
+    * GFX_SP_COMBO_CLUTS cluts (no sprite uses a higher one): treat any higher
+    * clut as an unused combo, exactly what the old full-size table held there.
+    cmpi.w  #GFX_SP_COMBO_CLUTS,d3
+    bhs     emit_hide
     move.w  d3,-(a7)
     lsl.w   #8,d3
     add.w   d3,d3                               | clut<<9 (combo is 16 bits)
@@ -2416,7 +2530,11 @@ spr_emit:
     moveq   #0,d4
     move.w  d3,d4
     add.l   d4,d4
+    .ifdef __sega32x__
+    lea     gfx_sprite_combo_tbl_32x,a0         | per-clut Andor frames (exact colours)
+    .else
     lea     gfx_sprite_combo_tbl,a0
+    .endif
     adda.l  d4,a0
     move.w  (a0),d3                             | descriptor
     cmpi.w  #0xFFFF,d3
@@ -2483,7 +2601,7 @@ osd_update_32_sprite_hw:
 *   flip     = SAT attr b11 (Hflip) -> bit0, b12 (Vflip) -> bit1
 md_build_dl:
     movem.l d0-d4/a0-a1,-(a7)
-    lea     md_sat_shadow,a0
+    movea.l (md_sat_front),a0
     lea     md_dl,a1
     moveq   #0,d3                               | entry count
     move.w  #SPR_CAP-1,d4                        | (move.w: SPR_CAP-1 may exceed moveq's 127)
@@ -2518,7 +2636,7 @@ bdl_done:
 
 * d4 = frame id -> d4 = VRAM tile index (0 = not resident, upload queued)
 spr_resolve_frame:
-    movem.l d0-d3/a0-a1,-(a7)
+    movem.l d0-d3/d5-d6/a0-a1,-(a7)
     lea     md_frame_slot,a0
     move.w  d4,d0
     add.w   d0,d0
@@ -2527,8 +2645,14 @@ spr_resolve_frame:
     * miss: need a free queue entry
     cmpi.w  #48,(md_q_count)
     bge     rf_fail
-    * allocate a slot not used this frame
+    * allocate a slot used neither by this build nor by any build from the
+    * one whose SAT is in VRAM onwards (md_vram_stamp): uploads can be spread
+    * over several vblanks (SPR_DMA_BUDGET) while that SAT is still shown.
+    * A slot is protected when its age (builds since its last use) is within
+    * d5 = builds since the displayed one.
     move.w  (md_frame_stamp),d3
+    move.w  d3,d5
+    sub.w   (md_vram_stamp),d5
     lea     md_slot_stamp,a1
     move.w  (md_spr_ring),d1
     move.w  #SPR_SLOTS-1,d2
@@ -2540,9 +2664,11 @@ rf_scan:
     move.w  (md_spr_floor),d1                   | wrap above the reserved title slots
 1:  move.w  d1,d0
     add.w   d0,d0
-    cmp.w   (a1,d0.w),d3
-    dbne    d2,rf_scan                          | loop while slot used this frame
-    beq.b   rf_fail                             | every slot in use
+    move.w  d3,d6
+    sub.w   (a1,d0.w),d6                        | age of the slot
+    cmp.w   d5,d6
+    dbhi    d2,rf_scan                          | loop while the slot is protected
+    bls.b   rf_fail                             | every slot protected
     move.w  d1,(md_spr_ring)
     * evict the frame previously cached there
     lea     md_slot_frame,a0
@@ -2576,11 +2702,11 @@ rf_hit:
     lsl.w   #2,d1
     addi.w  #GFX_POOL_BASE_TILE,d1
     move.w  d1,d4
-    movem.l (a7)+,d0-d3/a0-a1
+    movem.l (a7)+,d0-d3/d5-d6/a0-a1
     rts
 rf_fail:
     moveq   #0,d4
-    movem.l (a7)+,d0-d3/a0-a1
+    movem.l (a7)+,d0-d3/d5-d6/a0-a1
     rts
 
 ***************************************************************
@@ -2884,12 +3010,18 @@ md_coin_prev:       ds.b    1
 
 * sprite machinery
     .align 2
-md_sat_shadow:      ds.b    SPR_CAP*8           | full SAT image, DMA'd per frame
+md_sat_buf0:        ds.b    SPR_CAP*8           | SAT image A (front or back)
+md_sat_buf1:        ds.b    SPR_CAP*8           | SAT image B
+md_sat_front:       ds.l    1                   | published SAT: DMA'd / listed at vblank
+md_sat_back:        ds.l    1                   | SAT being built by osd_update_sprite_shadow
 md_sat_bias:        ds.w    1
 md_frame_stamp:     ds.w    1
 md_spr_ring:        ds.w    1
 md_spr_floor:       ds.w    1                   | lowest sprite-pool slot the cache may use
 md_q_count:         ds.w    1
+md_q_ready:         ds.w    1                   | queue entries of published builds
+md_front_stamp:     ds.w    1                   | build stamp of md_sat_front
+md_vram_stamp:      ds.w    1                   | build stamp of the SAT in VRAM
 md_q:               ds.w    2*48                | upload queue {slot, frame} - deep enough for
                                                 | the Andor-Genesis colour cycle, which requests
                                                 | ~40 new frames at once; a small cap dropped the
