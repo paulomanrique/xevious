@@ -999,6 +999,10 @@ md_opt_enter:
     bra     md_opt_done
 
 md_opt_exit:
+* the Start that closed the screen is usually still held when the core
+* resumes, and in free play a held Start starts a game: keep Start away
+* from the core until it is released
+    st      (md_start_lock)
 * point the attract thread back at the title stage: next tick it redraws
 * the whole title screen from scratch (the menu overwrote the fg layer)
     clr.b   (obj_tbl+_OBJSIZE*0x0F)             | drop the leftover sparkle
@@ -1280,6 +1284,18 @@ md_check_mode:
     beq     enter_game_mode
 
 enter_title_mode:
+* back on the title with no game starting: drop a pending game-start hold.
+* Closing the options screen restarts the title stage, whose redraw blanks
+* the bg for a moment; md_check_mode reads that as the title being left
+* (enter_game_mode: blank + hold for a game) and the screen stayed black
+* until the demo scrolled (~15 s). With the hold dropped, md_display_hold
+* reveals the title as soon as it settles.
+    tst.b   (start_pressed)
+    bne.b   0f
+    tst.b   (num_credits)
+    bne.b   0f
+    sf      (md_hold_start)
+0:
 * PAL1 = title palette
     lea     gfx_palette_title,a0
     VDP_W_CRAM 32
@@ -2856,8 +2872,18 @@ osd_read_coin:
     rts
 
 * bit0 = 1P start, bit1 = 2P start (caller tests the Z flag)
+* md_start_lock (set when the options screen closes) hides Start until
+* both pads release it
 osd_read_start:
     moveq   #0,d0
+    tst.b   (md_start_lock)
+    beq.b   0f
+    btst    #7,(md_pad1)
+    bne.b   2f                                  | still held: no start
+    btst    #7,(md_pad2)
+    bne.b   2f
+    sf      (md_start_lock)
+0:
     btst    #7,(md_pad1)
     beq.b   1f
     bset    #0,d0
@@ -3007,6 +3033,7 @@ md_pad2:            ds.b    1
 md_p1_prev:         ds.b    1
 md_p2_prev:         ds.b    1
 md_coin_prev:       ds.b    1
+md_start_lock:      ds.b    1                   | Start held since the options exit
 
 * sprite machinery
     .align 2
