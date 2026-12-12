@@ -25,17 +25,29 @@ extern const unsigned char  gfx_32x_font[];         /* 256 chars * 8 bytes, 1bpp
 extern const unsigned int   gfx_egg_32x[];          /* 320*224 bytes (8bpp) */
 extern const unsigned short gfx_egg_32x_pal[255];
 extern const unsigned int   gfx_namco_32x[];        /* 320*224 bytes: 1=black, 2=red */
+extern const unsigned int   gfx_bezel_32x[];        /* 224 rows * (48+48) bytes */
+extern const unsigned short gfx_bezel_32x_pal[127]; /* CRAM 129..255 */
 
 #define SPLASH_FRAMES 180                           /* boot logo: ~3s at 60Hz */
 
 #define FB_PIX_BYTE 0x200
 #define DL_OFF      0x18000
 #define HUD_OFF     0x19000
+#define BEZEL_OFF   0x19400                         /* word: 1 = draw the bezel */
 #define DL  ((volatile unsigned short *)((unsigned char *)&MARS_FRAMEBUFFER + DL_OFF))
 #define HUD ((volatile unsigned short *)((unsigned char *)&MARS_FRAMEBUFFER + HUD_OFF))
+#define BEZEL_ON (*(volatile unsigned short *)((unsigned char *)&MARS_FRAMEBUFFER + BEZEL_OFF))
 #define THRU 0x8000
 #define HUD_WHITE 200                               /* CRAM slot: HUD scores */
 #define HUD_RED   201                               /* CRAM slot: HUD labels */
+#define BEZEL_CRAM 129                              /* bezel colours: 129..255 */
+
+/* Side-bar bezel (art by Sid): the playfield is x 48..271, so the two 48-px
+ * bars outside it are free. Copied to SDRAM once, so the per-frame copy does
+ * not compete with the sprite blits for the cartridge bus. */
+#define BAR_LONGS 12                                /* 48 px = 12 longs */
+#define PF_LONGS  56                                /* 224 px = 56 longs */
+static unsigned int bezel_ram[224 * BAR_LONGS * 2];
 #define DISPMODE_32X (MARS_VDP_PRIO_68K | MARS_224_LINES | MARS_VDP_MODE_256)
 
 static volatile unsigned char *fb_pixels(void)
@@ -50,6 +62,8 @@ static void load_sprite_palette(void)
     cram[0] = COLOR(0, 0, 0);
     for (i = 0; i < 128; i++)
         cram[i + 1] = gfx_32x_palette[i] | THRU;
+    for (i = 0; i < 127; i++)                       /* bezel; 200/201 are the HUD */
+        cram[BEZEL_CRAM + i] = gfx_bezel_32x_pal[i] | THRU;
     cram[HUD_WHITE] = COLOR(31, 31, 31) | THRU;     /* HUD scores/digits */
     cram[HUD_RED]   = COLOR(31,  0,  0) | THRU;     /* HUD arcade labels */
 }
@@ -69,6 +83,30 @@ static void clear_transparent(void)
     int i;
     for (i = 0; i < 320 * 224 / 4; i++)
         fb32[i] = 0;
+}
+
+/* bezel on: clear only the playfield; the bars are repainted after the
+ * sprites, so a sprite crossing the playfield edge goes under the bezel */
+static void clear_playfield(void)
+{
+    volatile unsigned int *fb32 = (volatile unsigned int *)fb_pixels() + BAR_LONGS;
+    int y, i;
+    for (y = 0; y < 224; y++, fb32 += 80)
+        for (i = 0; i < PF_LONGS; i++)
+            fb32[i] = 0;
+}
+
+static void blit_bezel(void)
+{
+    volatile unsigned int *fb32 = (volatile unsigned int *)fb_pixels();
+    const unsigned int *src = bezel_ram;
+    int y, i;
+    for (y = 0; y < 224; y++, fb32 += 80, src += 2 * BAR_LONGS)
+        for (i = 0; i < BAR_LONGS; i++)
+        {
+            fb32[i] = src[i];
+            fb32[BAR_LONGS + PF_LONGS + i] = src[BAR_LONGS + i];
+        }
 }
 
 static void blit_egg(void)
@@ -169,6 +207,7 @@ static void blit_char(int ch, int px, int py, unsigned char color)
 int main(void)
 {
     int egg = 0;
+    int bezel;
     int s;
 
     MARS_SYS_COMM4 = 0;                     /* release the slave SH-2 (sound) */
@@ -186,6 +225,8 @@ int main(void)
         Hw32xScreenFlip(1);
     }
 
+    for (s = 0; s < 224 * BAR_LONGS * 2; s++)
+        bezel_ram[s] = gfx_bezel_32x[s];
     load_sprite_palette();
     MARS_SYS_COMM0 = 0;
 
@@ -208,7 +249,8 @@ int main(void)
 
             n = DL[0];
             if (n > 256) n = 256;
-            clear_transparent();
+            bezel = BEZEL_ON;
+            if (bezel) clear_playfield(); else clear_transparent();
             for (i = n - 1; i >= 0; i--)
             {
                 int x = (short)DL[1 + i * 4 + 0];
@@ -230,6 +272,7 @@ int main(void)
                     blit_char(hw & 0xFF, hx, hy, hw >> 8);
                 }
             }
+            if (bezel) blit_bezel();
             Hw32xScreenFlip(1);
             MARS_SYS_COMM0 = 0;
         }

@@ -24,6 +24,13 @@ viewed through a fixed 224-line window onto the 288-line logical field. The
 HUD that the arcade draws top/bottom is redirected to a 48-px panel on the
 right (Window plane). Background scroll maps to the VDP's vertical scroll.
 
+32X only: the two 48-px bars beside the playfield (x 0-47 and 272-319) show
+a bezel (art by Sid, `assets/bezel/bezel_xevious_32x.png`, converted by
+`assets/bezel/convert_bezel.py` to 125 colours in 32X CRAM 129-255). BEZEL
+in the options screen turns it off; it is on at power-up. The MD build has
+no bezel: the art needs ~256 unique tiles and a palette line of its own, and
+the MD VRAM and all four palette lines are already in use.
+
 ## Controls (3-button pad)
 
 | Input | Action |

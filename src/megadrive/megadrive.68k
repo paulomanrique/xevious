@@ -23,6 +23,7 @@
     .global osd_w_bg_videoram
     .global osd_update_scroll_hw
     .global md_hud
+    .global md_bezel
     .global md_hud_count
     .global osd_update_sprite_shadow
     .global osd_update_32_sprite_hw
@@ -337,6 +338,7 @@ md_hstest_done:
 * mode/scroll state
     clr.b   (md_mode)
     clr.b   (md_menu)
+    move.b  #1,(md_bezel)                       | 32X side-bar bezel: on by default
     clr.w   (md_menu_cnt)
     clr.w   (md_scroll_shadow)
     move.w  #VBIAS_GAME,(md_vbias)
@@ -880,11 +882,21 @@ md_redraw_all:
 *   SHOT   NORMAL / RAPID / CHETEIRO   (opt_fire)
 *   SPEED  NORMAL / FAST / CHETEIRO    (opt_ship_speed)
 *   SHIELD OFF / ON                    (invincible_flag)
+*   BEZEL  OFF / ON                    (md_bezel, 32X only, ON at boot: the
+*                                       SH-2 paints Sid's side-bar art; the
+*                                       MD has no VRAM or palette line left
+*                                       for it)
 * It is drawn with the core's own display_string/fg pipeline (fg cleared
 * first); leaving it points the attract thread back at the title stage,
 * which redraws the whole screen from scratch.
 * ===========================================================================
+    .ifdef  __sega32x__
+    .equ    OPT_ITEMS,  4
+    .equ    OPT_HINT,   0x151E                  | "PUSH START TO EXIT", srow 30
+    .else
     .equ    OPT_ITEMS,  3
+    .equ    OPT_HINT,   0x151C                  | "PUSH START TO EXIT", srow 28
+    .endif
     .equ    OPT_ROW0,   21                      | options: first item (srow)
     .equ    SM_ROW0,    19                      | start menu: first line (srow)
 
@@ -911,6 +923,17 @@ md_check_startmenu:
 
 * per-frame handler (md_vblank jumps here while md_opt_state != 0)
 md_options_frame:
+    .ifdef  __sega32x__
+* options screen (states 1-3): hand the SH-2 an empty sprite list every
+* frame, so the 32X sprites go away like the MD ones (md_opt_enter clears
+* the SAT) and a BEZEL change shows at once. The start menu (4-5) keeps
+* the frozen attract's sprites, as on the MD.
+    cmpi.b  #4,(md_opt_state)
+    bhs.b   0f
+    clr.w   (md_dl_count)
+    jsr     md_flush_32x
+0:
+    .endif
     move.b  (md_opt_state),d0
     subq.b  #1,d0
     beq     md_opt_enter                        | state 1: build the options
@@ -999,6 +1022,10 @@ md_opt_enter:
     bra     md_opt_done
 
 md_opt_exit:
+* the Start that closed the screen is usually still held when the core
+* resumes, and in free play a held Start starts a game: keep Start away
+* from the core until it is released
+    st      (md_start_lock)
 * point the attract thread back at the title stage: next tick it redraws
 * the whole title screen from scratch (the menu overwrote the fg layer)
     clr.b   (obj_tbl+_OBJSIZE*0x0F)             | drop the leftover sparkle
@@ -1149,11 +1176,11 @@ md_opt_draw_static:
     moveq   #0x1A,d1                            | red
     jsr     display_char_B_times
     lea     mo_str_hint(pc),a0
-    move.w  #0x151C,d0                          | "PUSH START TO EXIT", srow 28
+    move.w  #OPT_HINT,d0                        | "PUSH START TO EXIT"
     moveq   #18,d7
     moveq   #BANK_FG_VIDEORAM,d2
     jsr     display_string
-    move.w  #0x151C,d0
+    move.w  #OPT_HINT,d0
     moveq   #18,d7
     moveq   #BANK_FG_COLORRAM,d2
     moveq   #0x37,d1                            | white
@@ -1251,6 +1278,7 @@ mo_labels:
     .byte 0x1C,0x11,0x18,0x1D,0x24,0x24,0x24,0x24                          | "SHOT"
     .byte 0x1C,0x19,0x0E,0x0E,0x0D,0x24,0x24,0x24                          | "SPEED"
     .byte 0x1C,0x11,0x12,0x0E,0x15,0x0D,0x24,0x24                          | "SHIELD"
+    .byte 0x0B,0x0E,0x23,0x0E,0x15,0x24,0x24,0x24                          | "BEZEL"
 mo_values:
     .byte 0x17,0x18,0x1B,0x16,0x0A,0x15,0x24,0x24                          | "NORMAL"
     .byte 0x1B,0x0A,0x19,0x12,0x0D,0x24,0x24,0x24                          | "RAPID"
@@ -1261,9 +1289,12 @@ mo_values:
     .byte 0x18,0x0F,0x0F,0x24,0x24,0x24,0x24,0x24                          | "OFF"
     .byte 0x18,0x17,0x24,0x24,0x24,0x24,0x24,0x24                          | "ON"
     .byte 0x24,0x24,0x24,0x24,0x24,0x24,0x24,0x24                          | (unused)
+    .byte 0x18,0x0F,0x0F,0x24,0x24,0x24,0x24,0x24                          | "OFF"
+    .byte 0x18,0x17,0x24,0x24,0x24,0x24,0x24,0x24                          | "ON"
+    .byte 0x24,0x24,0x24,0x24,0x24,0x24,0x24,0x24                          | (unused)
     .align 2
-md_opt_var_tbl: .long opt_fire, opt_ship_speed, invincible_flag
-md_opt_max_tbl: .byte 2,2,1
+md_opt_var_tbl: .long opt_fire, opt_ship_speed, invincible_flag, md_bezel
+md_opt_max_tbl: .byte 2,2,1,1
     .align 2
 
 * title <-> game mode switch, detected via core bg shadow sentinel
@@ -1280,6 +1311,18 @@ md_check_mode:
     beq     enter_game_mode
 
 enter_title_mode:
+* back on the title with no game starting: drop a pending game-start hold.
+* Closing the options screen restarts the title stage, whose redraw blanks
+* the bg for a moment; md_check_mode reads that as the title being left
+* (enter_game_mode: blank + hold for a game) and the screen stayed black
+* until the demo scrolled (~15 s). With the hold dropped, md_display_hold
+* reveals the title as soon as it settles.
+    tst.b   (start_pressed)
+    bne.b   0f
+    tst.b   (num_credits)
+    bne.b   0f
+    sf      (md_hold_start)
+0:
 * PAL1 = title palette
     lea     gfx_palette_title,a0
     VDP_W_CRAM 32
@@ -2856,8 +2899,18 @@ osd_read_coin:
     rts
 
 * bit0 = 1P start, bit1 = 2P start (caller tests the Z flag)
+* md_start_lock (set when the options screen closes) hides Start until
+* both pads release it
 osd_read_start:
     moveq   #0,d0
+    tst.b   (md_start_lock)
+    beq.b   0f
+    btst    #7,(md_pad1)
+    bne.b   2f                                  | still held: no start
+    btst    #7,(md_pad2)
+    bne.b   2f
+    sf      (md_start_lock)
+0:
     btst    #7,(md_pad1)
     beq.b   1f
     bset    #0,d0
@@ -2984,6 +3037,7 @@ md_start_prev:      ds.b    1
 md_egg_state:       ds.b    1                   | 0 off, 1 enter, 2 show, 3 exit
 md_konami_step:     ds.b    1
 md_konami_prev:     ds.b    1
+md_bezel:           ds.b    1                   | 32X bezel option (0 off / 1 on)
     .align 2
 md_menu_cnt:        ds.w    1
 md_fg_ring:         ds.w    1
@@ -3007,6 +3061,7 @@ md_pad2:            ds.b    1
 md_p1_prev:         ds.b    1
 md_p2_prev:         ds.b    1
 md_coin_prev:       ds.b    1
+md_start_lock:      ds.b    1                   | Start held since the options exit
 
 * sprite machinery
     .align 2
