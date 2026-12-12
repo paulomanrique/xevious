@@ -22,7 +22,7 @@ import os
 import subprocess
 import sys
 
-VERSION = "alpha-0.06"
+VERSION = "alpha-0.05"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEBUG = "debug" in sys.argv[1:]
@@ -85,6 +85,7 @@ SH_SFILES = ["src/gfx_32x_data.s",    # incbins gfx_32x_palette/sprites
              "src/gfx_32x_font.s",    # incbins the 1bpp fg font for the arcade HUD
              "src/gfx_namco_32x.s",   # incbins the Namco boot-splash logo
              "src/gfx_egg_32x.s",     # incbins the 255-colour "cheteiro" egg image
+             "src/gfx_bezel_32x.s",   # incbins the side-bar bezel (assets/bezel)
              "src/snd_32x.s"]         # incbins the PCM sample blob + table
 SHCC_FLAGS = ("-m2 -mb -std=c99 -ffreestanding -Wall -O2 -fomit-frame-pointer "
               "-I src/sega32x/src -I src/sega32x/inc")
