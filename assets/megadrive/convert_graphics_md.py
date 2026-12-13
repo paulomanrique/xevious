@@ -12,6 +12,14 @@ Outputs (src/megadrive):
   gfx_fg_color_map.bin   64 bytes: arcade fg colour -> PAL0 slot (1..15)
 Also dumps PNG preview sheets in assets/megadrive/dumps for visual checks.
 
+--tate: the tate (vertical-monitor) build. The arcade graphics in
+xevious_gfx.c are upright for the 224x288 portrait screen; the tate build
+shows the arcade's native 288x224 raster (the player turns the TV 90 degrees
+clockwise, like the arcade monitor), so every pattern is turned back 90
+degrees counter-clockwise before anything else. The outputs go to
+src/megadrive/tate and src/sega32x/src/tate; build_md.py / build_32x.py with
+"tate" put those folders first on the include path.
+
 Combo table word formats:
   bg:     0x8000 + (pal<<13) + (vflip<<12) + (hflip<<11) + tile_index (tile in
           VRAM tiles; pal = MD palette line 1-3, bits 14-13 as in a nametable
@@ -20,13 +28,18 @@ Combo table word formats:
   sprite: (vflip<<15) + (hflip<<14) + (pal<<13) + frame_id  (0xFFFF = unused;
           pal: 0 -> PAL2, 1 -> PAL3)
 """
-import ast, json, os, re, collections
+import ast, json, os, re, sys, collections
 from PIL import Image
+
+TATE = "--tate" in sys.argv[1:]
 
 this_dir = os.path.dirname(os.path.abspath(__file__))
 amiga_dir = os.path.join(this_dir, "..", "amiga")
-out_dir = os.path.normpath(os.path.join(this_dir, "..", "..", "src", "megadrive"))
-dump_dir = os.path.join(this_dir, "dumps")
+out_dir = os.path.normpath(os.path.join(this_dir, "..", "..", "src", "megadrive",
+                                        *(["tate"] if TATE else [])))
+dump_dir = os.path.join(this_dir, "dumps", *(["tate"] if TATE else []))
+# 32X outputs: folder, and the same folder as the SH-2 build's .incbin sees it
+sega_sub = "src/tate" if TATE else "src"
 
 TITLE_TILES = set(range(416, 512)) | {240, 241, 242, 243, 244, 245, 246, 247, 248, 249}
 TRANSPARENT = (255, 0, 255)
@@ -189,6 +202,24 @@ def canon(px, w, h):
     best = min(cands, key=lambda t: t[0])
     return best
 
+def rot_ccw(px, n):
+    """turn an n x n pattern 90 degrees counter-clockwise (portrait -> the
+    arcade's native raster): out(x, y) = in(n-1-y, x)"""
+    return [px[x * n + (n - 1 - y)] for y in range(n) for x in range(n)]
+
+def load_font(size):
+    for path in ("C:/Windows/Fonts/arialbd.ttf",
+                 "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
+                 "/usr/share/fonts/TTF/LiberationSans-Bold.ttf",
+                 "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"):
+        try:
+            from PIL import ImageFont
+            return ImageFont.truetype(path, size)
+        except Exception:
+            pass
+    from PIL import ImageFont
+    return ImageFont.load_default()
+
 def tile_4bpp(slots8x8):
     """pack 64 pixel slot values (0-15) into 32 bytes of MD 4bpp"""
     out = bytearray()
@@ -213,6 +244,7 @@ def frame_to_md_tiles(slots16):
 
 def main():
     os.makedirs(dump_dir, exist_ok=True)
+    os.makedirs(out_dir, exist_ok=True)
     gfx = parse_gfx_c(os.path.join(amiga_dir, "xevious_gfx.c"))
     palette = [tuple(c) for c in gfx["palette"]]
     bg_cluts = gfx["bg_tile_clut"]
@@ -220,6 +252,10 @@ def main():
     bg_tiles = gfx["bg_tile"]
     sprites = gfx["sprite"]
     fg_tiles = gfx["fg_tile"]
+    if TATE:
+        bg_tiles = [rot_ccw(t, 8) for t in bg_tiles]
+        sprites = [rot_ccw(t, 16) for t in sprites]
+        fg_tiles = [rot_ccw(t, 8) for t in fg_tiles]
 
     bg_usage = load_usage(os.path.join(amiga_dir, "bg_tile_clut.json"))
     sprite_usage = load_usage(os.path.join(amiga_dir, "sprite_tile_clut.json"))
@@ -458,8 +494,8 @@ def main():
                   f"({len(frames)*128} bytes)")
 
     # ---------- 32X sprite assets (8bpp + full arcade palette, by MD frame id) ----------
-    sega_dir = os.path.normpath(os.path.join(this_dir, "..", "..", "src", "sega32x", "src"))
-    if os.path.isdir(os.path.dirname(sega_dir)):
+    sega_dir = os.path.normpath(os.path.join(this_dir, "..", "..", "src", "sega32x", sega_sub))
+    if os.path.isdir(os.path.join(this_dir, "..", "..", "src", "sega32x")):
         os.makedirs(sega_dir, exist_ok=True)
         pal32x = bytearray()
         for r, g, b in palette:                       # arcade 8-bit RGB -> 32X 5:5:5
@@ -477,8 +513,8 @@ def main():
             f.write("    .global _gfx_32x_sprites\n")
             f.write("    .global _gfx_32x_nframes\n\n")
             f.write("    .section .rodata\n\n")
-            f.write("    .align 2\n_gfx_32x_palette:\n    .incbin \"src/gfx_32x_palette.bin\"\n\n")
-            f.write("    .align 2\n_gfx_32x_sprites:\n    .incbin \"src/gfx_32x_sprites.bin\"\n\n")
+            f.write(f"    .align 2\n_gfx_32x_palette:\n    .incbin \"{sega_sub}/gfx_32x_palette.bin\"\n\n")
+            f.write(f"    .align 2\n_gfx_32x_sprites:\n    .incbin \"{sega_sub}/gfx_32x_sprites.bin\"\n\n")
             f.write("    .align 2\n_gfx_32x_nframes:\n    .long " + str(len(frames32x) + len(extras32x)) + "\n")
         report.append(f"32X: {len(frames32x) + len(extras32x)} frames "
                       f"({(len(frames32x) + len(extras32x))*256} bytes), "
@@ -595,6 +631,8 @@ def main():
         from PIL import ImageDraw, ImageFont, ImageChops
         px_dir = os.path.join(this_dir, "easteregg")
         W, H = 320, 224
+        if TATE:
+            return build_egg_canvas_tate(px_dir)
         canvas = Image.new("RGB", (W, H), (0, 0, 0))
         logo = Image.open(os.path.join(px_dir, "logo.png")).convert("RGB")
         lw = 240
@@ -615,11 +653,7 @@ def main():
             ).convert("RGB").resize((AV, AV), Image.LANCZOS)
         canvas.paste(avatar, (ax, ay))
         draw = ImageDraw.Draw(canvas)
-        try:
-            font = ImageFont.truetype("C:/Windows/Fonts/arialbd.ttf", 22)
-            font2 = ImageFont.truetype("C:/Windows/Fonts/arialbd.ttf", 16)
-        except Exception:
-            font = font2 = ImageFont.load_default()
+        font, font2 = load_font(22), load_font(16)
         txt = "Eu sou cheteiro!!!"
         bb = draw.textbbox((0, 0), txt, font=font)
         draw.text(((W - (bb[2] - bb[0])) // 2, 184), txt, fill=(255, 230, 0), font=font)
@@ -627,12 +661,56 @@ def main():
         bb = draw.textbbox((0, 0), url, font=font2)
         draw.text(((W - (bb[2] - bb[0])) // 2, 221 - bb[3]), url,
                   fill=(255, 255, 255), font=font2)
+        return egg_from_canvas(canvas, ax, ay, AV)
 
+    def logo_keyed(px_dir, lw):
+        """the egg logo at width lw plus its paste mask (see build_egg)"""
+        from PIL import ImageChops
+        logo = Image.open(os.path.join(px_dir, "logo.png")).convert("RGB")
+        lh = max(1, round(logo.height * lw / logo.width))
+        logo = logo.resize((lw, lh), Image.LANCZOS)
+        r, gg, bb = logo.split()
+        mx = ImageChops.lighter(ImageChops.lighter(r, gg), bb)
+        sat = ImageChops.subtract(mx, ImageChops.darker(ImageChops.darker(r, gg), bb))
+        is_light = mx.point(lambda v: 255 if v > 110 else 0)
+        is_grey = sat.point(lambda v: 255 if v < 40 else 0)
+        return logo, ImageChops.invert(ImageChops.multiply(is_light, is_grey))
+
+    def build_egg_canvas_tate(px_dir):
+        """tate: the same screen composed upright for a 224x320 portrait
+        monitor, then turned 90 degrees counter-clockwise into the 320x224
+        raster the hardware scans (the viewer turns the TV back)"""
+        from PIL import ImageDraw
+        PW, PH = 224, 320
+        canvas = Image.new("RGB", (PW, PH), (0, 0, 0))
+        logo, keep = logo_keyed(px_dir, 208)
+        canvas.paste(logo, ((PW - logo.width) // 2, 40), keep)
+        AV, pax, pay = 96, 64, 112                       # tile-aligned
+        avatar = Image.open(os.path.join(px_dir, "avatar.jpg")
+            ).convert("RGB").resize((AV, AV), Image.LANCZOS)
+        canvas.paste(avatar, (pax, pay))
+        draw = ImageDraw.Draw(canvas)
+        for txt, size, y, fill in (("Eu sou cheteiro!!!", 22, 232, (255, 230, 0)),
+                                   ("youtube.com/PIXELpuro", 16, 276, (255, 255, 255))):
+            while True:
+                font = load_font(size)
+                bb = draw.textbbox((0, 0), txt, font=font)
+                if bb[2] - bb[0] <= PW - 12 or size <= 8:
+                    break
+                size -= 1
+            draw.text(((PW - (bb[2] - bb[0])) // 2, y), txt, fill=fill, font=font)
+        canvas = canvas.rotate(90, expand=True)          # counter-clockwise
+        assert canvas.size == (320, 224)
+        # the avatar box after the turn: x' = y, y' = (PW-1) - x
+        return egg_from_canvas(canvas, pay, PW - pax - AV, AV)
+
+    def egg_from_canvas(canvas, ax, ay, AV):
+        W, H = canvas.size
         # ---- 32X full-colour egg: the whole 320x224 screen, up to 255 colours
         # (vs the MD's ~28). Pixel value = palette idx + 1 (1..255; 0 stays the
         # transparent slot). The SH-2 blits this image straight to its framebuffer.
-        sega_dir = os.path.normpath(os.path.join(this_dir, "..", "..", "src", "sega32x", "src"))
-        if os.path.isdir(os.path.dirname(sega_dir)):
+        sega_dir = os.path.normpath(os.path.join(this_dir, "..", "..", "src", "sega32x", sega_sub))
+        if os.path.isdir(os.path.join(this_dir, "..", "..", "src", "sega32x")):
             os.makedirs(sega_dir, exist_ok=True)
             q = canvas.quantize(colors=255, dither=0)
             with open(os.path.join(sega_dir, "gfx_egg_32x.bin"), "wb") as f:
@@ -649,8 +727,8 @@ def main():
                 f.write("! generated by assets/megadrive/convert_graphics_md.py - DO NOT EDIT\n\n")
                 f.write("    .global _gfx_egg_32x\n    .global _gfx_egg_32x_pal\n\n")
                 f.write("    .section .rodata\n\n")
-                f.write("    .balign 4\n_gfx_egg_32x:\n    .incbin \"src/gfx_egg_32x.bin\"\n\n")
-                f.write("    .align 2\n_gfx_egg_32x_pal:\n    .incbin \"src/gfx_egg_32x_pal.bin\"\n")
+                f.write(f"    .balign 4\n_gfx_egg_32x:\n    .incbin \"{sega_sub}/gfx_egg_32x.bin\"\n\n")
+                f.write(f"    .align 2\n_gfx_egg_32x_pal:\n    .incbin \"{sega_sub}/gfx_egg_32x_pal.bin\"\n")
             report.append("32X egg: 320x224 image, 255-colour palette")
 
         px = canvas.load()

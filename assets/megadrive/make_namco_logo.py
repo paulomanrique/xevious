@@ -14,10 +14,21 @@ plane-B nametable (tile ids pool-relative, loader adds GFX_POOL_BASE_TILE) + a
 md_boot_splash shows it between the TMSS notice and the title screen.
 
 Run once after changing the source logo:  py assets/megadrive/make_namco_logo.py
+
+--tate: the tate build's splash, written to src/sega32x/src/tate and
+src/megadrive/tate. The wordmark is laid out upright on a 224x320 portrait
+screen and the canvas turned 90 degrees counter-clockwise into the 320x224
+raster (the viewer turns the TV clockwise). Namco_logo.png is not in the
+repository, so when it is missing the wordmark is taken from the committed
+landscape image (gfx_namco_32x.bin) instead.
 """
 import os
 import struct
+import sys
 from PIL import Image
+
+TATE = "--tate" in sys.argv[1:]
+TATE_LOGO_W = 200         # wordmark width on the 224px-wide portrait screen
 
 W, H = 320, 224
 LOGO_W = 280              # wordmark width on the 320px screen (leaves a margin)
@@ -27,18 +38,48 @@ here = os.path.dirname(os.path.abspath(__file__))
 src = os.path.join(here, "Namco_logo.png")
 out_dir = os.path.normpath(os.path.join(here, "..", "..", "src", "sega32x", "src"))
 md_dir = os.path.normpath(os.path.join(here, "..", "..", "src", "megadrive"))
+landscape_bin = os.path.join(out_dir, "gfx_namco_32x.bin")
+sega_sub = "src"
+if TATE:
+    out_dir = os.path.join(out_dir, "tate")
+    md_dir = os.path.join(md_dir, "tate")
+    sega_sub = "src/tate"
+
+
+def wordmark_rgba(width):
+    """the wordmark as red-on-transparent RGBA, scaled to `width`"""
+    if os.path.exists(src):
+        im = Image.open(src).convert("RGBA")
+        im = im.crop(im.split()[3].getbbox())
+    else:
+        # coverage from the committed landscape splash: index 1..LEVELS
+        data = open(landscape_bin, "rb").read()
+        cov = Image.frombytes("L", (W, H), bytes(
+            min(255, (v - 1) * 255 // (LEVELS - 1)) for v in data))
+        cov = cov.crop(cov.getbbox())
+        im = Image.new("RGBA", cov.size, (255, 0, 0, 0))
+        im.putalpha(cov)
+    nh = max(1, round(im.height * width / im.width))
+    return im.resize((width, nh), Image.LANCZOS)
 
 
 def main():
-    im = Image.open(src).convert("RGBA")
-    im = im.crop(im.split()[3].getbbox())          # trim transparent margins (alpha bbox)
-
-    w, h = im.size
-    nh = max(1, round(h * LOGO_W / w))
-    im = im.resize((LOGO_W, nh), Image.LANCZOS)
-
-    canvas = Image.new("RGB", (W, H), (0, 0, 0))
-    canvas.paste(im, ((W - LOGO_W) // 2, (H - nh) // 2), im)   # composite over black via alpha
+    os.makedirs(out_dir, exist_ok=True)
+    os.makedirs(md_dir, exist_ok=True)
+    if TATE:
+        im = wordmark_rgba(TATE_LOGO_W)
+        nh = im.height
+        portrait = Image.new("RGB", (H, W), (0, 0, 0))
+        portrait.paste(im, ((H - TATE_LOGO_W) // 2, (W - nh) // 2), im)
+        canvas = portrait.rotate(90, expand=True)  # counter-clockwise -> 320x224
+        assert canvas.size == (W, H)
+        logo_w = TATE_LOGO_W
+    else:
+        im = wordmark_rgba(LOGO_W)
+        nh = im.height
+        canvas = Image.new("RGB", (W, H), (0, 0, 0))
+        canvas.paste(im, ((W - LOGO_W) // 2, (H - nh) // 2), im)   # composite over black via alpha
+        logo_w = LOGO_W
 
     red = canvas.split()[0].load()                 # red channel == logo coverage (red on black)
     out = bytearray(W * H)
@@ -55,9 +96,9 @@ def main():
                 "    .section .rodata\n\n"
                 "    .align 2\n"
                 "_gfx_namco_32x:\n"
-                '    .incbin "src/gfx_namco_32x.bin"\n')
+                '    .incbin "%s/gfx_namco_32x.bin"\n' % sega_sub)
     print("namco logo -> %s (wordmark %dx%d, %d bytes)"
-          % (os.path.join(out_dir, "gfx_namco_32x.bin"), LOGO_W, nh, len(out)))
+          % (os.path.join(out_dir, "gfx_namco_32x.bin"), logo_w, nh, len(out)))
     make_md(out)
 
 

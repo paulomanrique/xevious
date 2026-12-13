@@ -47,6 +47,40 @@
 * arcade bg rows 0..63 -> plane B rows 0..63 (vscroll selects window)
     .equ    MD_LEFT_COL,    6
     .equ    FG_DUMP_ROW,    44
+* TATE (build_md.py / build_32x.py "tate"): the screen is the arcade's native
+* 288x224 raster, for a TV turned 90 degrees clockwise like the arcade monitor.
+* The patterns come pre-turned from convert_graphics_md.py --tate, and every
+* position here is the normal build's portrait position turned the same way:
+*   tate x = portrait y + 16,  tate y = 223 - portrait x
+* so the whole 288-line field shows (16 px margins at x 0-15 and 304-319,
+* masked by opaque plane A tiles), the arcade's own HUD rows included:
+*   fg row r (srow r-4), col c -> plane A column r-2, row c-2
+*   bg row r, col c            -> plane B column r, row c-2 (64x64 plane)
+*   bg scroll                  -> plane B hscroll (vscroll only on menus)
+* On the 32X the HUD rows (srows 0-1 and 35) are not on plane A: the SH-2
+* draws them from the fg shadow over its sprites (md_build_hud), as the
+* normal build does with its HUD.
+    .ifdef  TATE
+    .equ    TATE_X0,        16                  | screen x of portrait y 0
+    .equ    TATE_MASK_W,    2                   | masked columns on each side
+    .ifdef  __sega32x__
+    .equ    TATE_FG_ROW0,   6                   | plane A: srows 2..34
+    .equ    TATE_FG_ROWS,   33
+    .else
+    .equ    TATE_FG_ROW0,   4                   | plane A: srows 0..35
+    .equ    TATE_FG_ROWS,   36
+    .endif
+    .endif
+* nametable flip bits for the arcade flip attributes (fg/bg attr b7/b6,
+* sprite _ATTR b3/b2): turned 90 degrees, the normal build's "yflip" is the
+* MD's Hflip; tate keeps the arcade's own axes
+    .ifdef  TATE
+    .equ    BGF_B7,         12                  | Vflip
+    .equ    BGF_B6,         11                  | Hflip
+    .else
+    .equ    BGF_B7,         11                  | Hflip
+    .equ    BGF_B6,         12                  | Vflip
+    .endif
 * display window: arcade screen rows (srow 0-35; fg row = srow+4)
 *  game:  srows 4..31  (top HUD srows 0-1 and bottom srow 35 live on the panel)
 *  title: srows 7..34  (logos, hiscore table, copyright lines)
@@ -196,6 +230,29 @@ md_platform_init:
     andi.w  #0x3F,d0                            | row
     move.w  d7,d1
     lsr.w   #6,d1                               | col
+    .ifdef  TATE
+* tate: fg row r -> plane A column r-2, col c -> plane A row c-2
+    move.w  d0,d3
+    subi.w  #TATE_FG_ROW0,d3
+    cmpi.w  #TATE_FG_ROWS,d3
+    bcc.b   7f                                  | not shown: null cmd
+    move.w  d1,d2
+    subq.w  #2,d2                               | plane A row 0..27
+    cmpi.w  #28,d2
+    bcs.b   5f
+7:  moveq   #0,d4
+    move.l  d4,(a0)+
+    bra.b   8f
+5:  lsl.w   #6,d2                               | row*64
+    add.w   d0,d2
+    subq.w  #2,d2                               | + column (fg row - 2)
+    add.w   d2,d2
+    addi.w  #VRAM_PLANE_A,d2
+    move.w  d2,d3
+    bsr     md_vram_cmd
+    move.l  d4,(a0)+
+    bra.b   8f
+    .endif
     moveq   #29,d2
     sub.w   d1,d2
     andi.w  #0x1F,d2
@@ -305,6 +362,9 @@ md_platform_init:
 
 * fill the panel with the opaque tile and draw static labels
     bsr     md_panel_init
+    .ifdef  TATE
+    bsr     md_tate_mask
+    .endif
 
 * load the PCM4 sound driver (Z80 is still parked from startup)
     bsr     md_sound_init
@@ -579,6 +639,29 @@ md_vblank:
     tst.b   (md_opt_state)
     bne     md_options_frame                    | options up: same, menu owns the frame
 
+    .ifdef  TATE
+* tate: the terrain scroll is plane B's hscroll. Normal build: screen y =
+* plane y - (vbias + scroll), portrait y = screen y + fg vscroll; tate x =
+* portrait y + 16, so hscroll = fg vscroll + 16 - (vbias + scroll). The menu
+* nudge (BGH_TITLE, a portrait x shift) becomes plane B's vscroll; plane A
+* does not move.
+    move.w  (md_fg_vscroll),d0
+    addi.w  #TATE_X0,d0
+    sub.w   (md_vbias),d0
+    sub.w   (md_scroll_shadow),d0
+    andi.w  #0x1FF,d0
+    VDP_W_VRAM VRAM_HSCROLL
+    move.w  #0,(VDP_DATA)                       | plane A
+    move.w  d0,(VDP_DATA)                       | plane B
+    moveq   #0,d0
+    tst.b   (md_menu)
+    beq.b   0f
+    moveq   #BGH_TITLE,d0
+0:  VDP_W_VSRAM 0
+    move.w  #0,(VDP_DATA)                       | plane A
+    move.w  d0,(VDP_DATA)                       | plane B
+    bra     md_scroll_done
+    .endif
 * flush plane B vscroll. The player flies UP, so terrain must scroll DOWN as
 * the core's scroll counter increases; on MD that means INCREASING vscroll.
     move.w  (md_vbias),d0
@@ -598,6 +681,7 @@ md_vblank:
     VDP_W_VSRAM 0
     move.w  (md_fg_vscroll),d0
     move.w  d0,(VDP_DATA)
+md_scroll_done:
 
     .ifdef __sega32x__
 * 32X: no MD hardware sprites. Turn the SAT shadow into a sprite display list
@@ -790,6 +874,11 @@ md_egg_enter:
     VDP_W_VSRAM 0                               | both planes' vscroll = 0
     move.w  #0,(VDP_DATA)
     move.w  #0,(VDP_DATA)
+    .ifdef  TATE
+    VDP_W_VRAM VRAM_HSCROLL                     | tate: the bg scroll is the
+    move.w  #0,(VDP_DATA)                       | hscroll - zero both planes
+    move.w  #0,(VDP_DATA)
+    .endif
     movea.l (md_sat_front),a0                  | hide sprites: zero only the Y of each
     move.w  #80-1,d7                           | entry, NOT the static size/link fields
 5:  clr.w   (a0)                               | (zeroing those breaks the SAT link
@@ -816,6 +905,9 @@ md_egg_exit:
     move.w  #VDPR17,(VDP_CTRL)                 | re-enable the HUD window
     bsr     md_fg_ovf_invalidate               | egg tiles overwrote the fg overflow glyphs
     bsr     md_redraw_all                      | rebuild plane A/B from the core shadows
+    .ifdef  TATE
+    bsr     md_tate_mask                       | the egg wiped plane A
+    .endif
     move.w  #VDPR01_ON,(VDP_CTRL)
     clr.b   (md_egg_state)
     clr.b   (md_konami_step)
@@ -891,8 +983,13 @@ md_redraw_all:
 * which redraws the whole screen from scratch.
 * ===========================================================================
     .ifdef  __sega32x__
+    .ifndef TATE                                | (tate: no side bars, no bezel)
     .equ    OPT_ITEMS,  4
     .equ    OPT_HINT,   0x151E                  | "PUSH START TO EXIT", srow 30
+    .else
+    .equ    OPT_ITEMS,  3
+    .equ    OPT_HINT,   0x151C                  | "PUSH START TO EXIT", srow 28
+    .endif
     .else
     .equ    OPT_ITEMS,  3
     .equ    OPT_HINT,   0x151C                  | "PUSH START TO EXIT", srow 28
@@ -1550,6 +1647,38 @@ md_panel_putg:
     movem.l (a7)+,d4-d5/a0
     rts
 
+    .ifdef  TATE
+* tate: opaque high-priority tiles over plane A columns 0-1 and 38-39, the
+* 16 px on each side of the 288-px field (the bg plane wraps there, and the
+* sprites - low priority - go under it). Those columns hold no fg cell.
+md_tate_mask:
+    movem.l d0-d5/d7,-(a7)
+    move.w  #0x8000+PANEL_TILE+PG_SOLID,d5      | priority, PAL0, solid black
+    moveq   #0,d0                               | row
+1:  moveq   #0,d1                               | side: column 0, then 38
+2:  moveq   #TATE_MASK_W-1,d7
+    move.w  d0,d3
+    lsl.w   #6,d3
+    add.w   d1,d3
+    add.w   d3,d3
+    addi.w  #VRAM_PLANE_A,d3
+    bsr     md_vram_cmd
+    move.w  sr,-(a7)
+    move    #0x2700,sr
+    move.l  d4,(VDP_CTRL)
+3:  move.w  d5,(VDP_DATA)
+    dbf     d7,3b
+    move.w  (a7)+,sr
+    addi.w  #40-TATE_MASK_W,d1
+    cmpi.w  #40,d1
+    blt.b   2b
+    addq.w  #1,d0
+    cmpi.w  #28,d0
+    blt.b   1b
+    movem.l (a7)+,d0-d5/d7
+    rts
+    .endif
+
 ***************************************************************
 *** Arcade HUD - built as a display list of {fb_x, fb_y, char}.
 *** 32X: rendered by the SH-2 ON TOP of the sprites (the 32X layer covers
@@ -1567,6 +1696,11 @@ md_panel_putg:
 * strip, plane A row 31 = lives row)
     .equ    HUD_COLS, 28
     .equ    HUD_CELLS, 3*HUD_COLS
+    .ifdef  TATE
+    .equ    HUD_MAX, 3*28                       | HUD list capacity (sega32x main.c)
+    .else
+    .equ    HUD_MAX, 80
+    .endif
 
 * per-frame arcade-HUD driver. Called FIRST in the vblank handler so the VDP
 * writes land while the beam is still far from the score strip (rows 0-1).
@@ -1659,8 +1793,16 @@ md_hud_frame:
     beq.b   md_hud_set
     sf      d0
 md_hud_set:
+    .ifdef  TATE
+    .ifndef __sega32x__
+    sf      d0                                  | tate MD: the HUD is on plane A
+    .endif
+    .endif
     move.b  d0,(md_hud_on)
     bsr     md_build_hud
+    .ifdef  TATE
+    rts                                         | no window strip in tate
+    .endif
     .ifndef __sega32x__
     bsr     md_hud_render
 * window: keep VDPR17's right-side strip (it masks the bg columns the arcade
@@ -1679,6 +1821,52 @@ md_hudwin_set:
 md_build_hud:
     movem.l d0-d7/a0-a2,-(a7)
     clr.w   (md_hud_count)
+    .ifdef  TATE
+    .ifdef  __sega32x__
+* tate (32X): the arcade's own HUD cells - fg rows 4, 5 and 39 (srows 0, 1
+* and 35) - straight from the fg shadow, at their turned positions, whenever
+* the display shows (the arcade draws these rows on every screen). Colour =
+* the arcade fg colour code + 1, its 32X CRAM slot.
+    tst.b   (md_boot_done)
+    beq     mbh_done
+    lea     md_tate_hud_rows(pc),a1
+    moveq   #3-1,d6
+1:  moveq   #0,d5
+    move.b  (a1)+,d5                            | fg row
+    move.w  d5,d0
+    subq.w  #4,d0
+    lsl.w   #3,d0
+    addi.w  #TATE_X0,d0                         | fb_x = srow*8 + 16
+    moveq   #2,d7                               | col 2..29
+2:  move.w  d7,d3
+    lsl.w   #6,d3
+    add.w   d5,d3                               | fg offset = col*64 + row
+    lea     fg_videoram,a0
+    moveq   #0,d1
+    move.b  (a0,d3.w),d1                        | char
+    cmpi.b  #CH_SPACE,d1
+    beq.b   3f
+    lea     fg_colorram,a0
+    move.b  (a0,d3.w),d3                        | attr -> colour code
+    moveq   #0,d4
+    move.b  d3,d4
+    lsr.w   #2,d4
+    andi.w  #0x0F,d4
+    andi.w  #3,d3
+    lsl.w   #4,d3
+    or.w    d3,d4
+    addq.w  #1,d4                               | 32X CRAM slot
+    move.w  d7,d2
+    subq.w  #2,d2
+    lsl.w   #3,d2                               | fb_y = (col-2)*8
+    bsr     md_hud_putc
+3:  addq.w  #1,d7
+    cmpi.w  #30,d7
+    blt.b   2b
+    dbf     d6,1b
+    .endif
+    bra     mbh_done                            | (tate MD: plane A has the HUD)
+    .endif
     tst.b   (md_hud_on)
     beq     mbh_done                            | HUD hidden on title/text screens
 * top labels (row 0) - arcade red
@@ -1779,7 +1967,7 @@ md_hud_puts:
 md_hud_putc:
     movem.l d1/d3/a0,-(a7)
     move.w  (md_hud_count),d3
-    cmpi.w  #80,d3
+    cmpi.w  #HUD_MAX,d3
     bge.b   9f
     addq.w  #1,(md_hud_count)
     mulu    #6,d3
@@ -1831,6 +2019,9 @@ md_hud_digit:
 1:  bra     md_hud_putc                          | digit char code = digit value
 2:  rts                                          | leading zero: emit nothing
 
+    .ifdef  TATE
+md_tate_hud_rows: .byte 4, 5, 39                 | fg rows of the arcade HUD
+    .endif
 hud_str_1up:    .byte 3, 0x01,0x1E,0x19          | "1UP"
 hud_str_2up:    .byte 3, 0x02,0x1E,0x19          | "2UP"
 hud_str_high:   .byte 4, 0x11,0x12,0x10,0x11     | "HIGH"
@@ -1935,7 +2126,7 @@ md_hud_render:
 	.bss
 	.even
 md_hud:
-	ds.b	6*80
+	ds.b	6*HUD_MAX
 md_hud_count:
 	ds.w	1
 md_hud_on:
@@ -2111,10 +2302,10 @@ fg_col_done:
     moveq   #0,d5
     btst    #7,d2
     beq.b   6f
-    bset    #11,d5
+    bset    #BGF_B7,d5                          | (tate: axes as in bg_write)
 6:  btst    #6,d2
     beq.b   7f
-    bset    #12,d5
+    bset    #BGF_B6,d5
 7:  or.w    d5,d4
     * write nametable cell
     lea     md_fg_cmd_tbl,a0
@@ -2282,16 +2473,32 @@ bg_write:
     * arcade colorram flips: screen is rotated 90 vs this upright display, so
     * attr b7 ("yflip") = MD Hflip (b11), b6 ("xflip") = MD Vflip (b12). XOR onto
     * the combo's dedup flips. (Same axis convention as the sprite path / Amiga.)
+    * (tate: the arcade's own axes - BGF_B7/BGF_B6)
     moveq   #0,d5
     btst    #7,d2
     beq.b   4f
-    bset    #11,d5
+    bset    #BGF_B7,d5
 4:  btst    #6,d2
     beq.b   5f
-    bset    #12,d5
+    bset    #BGF_B6,d5
 5:  eor.w   d5,d4
     andi.w  #0x7FFF,d4                          | palette line comes from the combo
                                                 | (game tiles PAL1-3, title PAL1)
+    .ifdef  TATE
+    * tate: plane B column = bg row (offset&0x3F), row = col-2 (offset>>6);
+    * the rows outside 0..27 go to row 40, never on screen
+    move.w  d0,d3
+    lsr.w   #6,d3                               | arcade col
+    subq.w  #2,d3
+    cmpi.w  #28,d3
+    bcs.b   6f
+    moveq   #40,d3
+6:  lsl.w   #6,d3                               | row*64
+    move.w  d0,d2
+    andi.w  #0x3F,d2                            | + column
+    add.w   d3,d2
+    bra.b   7f
+    .endif
     * compute plane B VDP command from the arcade offset (no cached table):
     * bg row = offset&0x3F, md col = MD_LEFT_COL + ((29 - offset>>6) & 31)
     move.w  d0,d2
@@ -2304,7 +2511,7 @@ bg_write:
     andi.w  #0x1F,d1
     addi.w  #MD_LEFT_COL,d1
     add.w   d1,d2                               | row*64 + md col
-    add.w   d2,d2                               | cell byte offset
+7:  add.w   d2,d2                               | cell byte offset
     addi.w  #VRAM_PLANE_B,d2                    | plane B address
     moveq   #0,d5
     move.w  d2,d5
@@ -2545,6 +2752,25 @@ spr_emit:
     .ifdef DIAG_NO_SPR
     bra     emit_hide
     .endif
+    .ifdef  TATE
+    * tate: SAT X = X_px + dlong + 128 (portrait y + 16), shown for x 1..303;
+    * SAT Y = Y_px + dshort + 112 (223 - portrait x), with the normal
+    * build's short-axis cull (Y_px + dshort in 16..239)
+    add.w   d2,d0
+    cmpi.w  #1,d0
+    blt     emit_hide
+    cmpi.w  #303,d0
+    bgt     emit_hide
+    addi.w  #128,d0                             | d0 = SAT X (for now)
+    add.w   d6,d1
+    cmpi.w  #16,d1
+    blt     emit_hide
+    cmpi.w  #239,d1
+    bgt     emit_hide
+    addi.w  #112,d1                             | d1 = SAT Y
+    exg     d0,d1                               | d0 = SAT Y, d1 = SAT X (as below)
+    bra.b   3f
+    .endif
     * SAT Y = X_px + dlong + bias; cull outside (112,351)
     add.w   d2,d0
     add.w   (md_sat_bias),d0
@@ -2561,6 +2787,7 @@ spr_emit:
     blt     emit_hide
     cmpi.w  #384,d1
     bgt     emit_hide
+3:
     * combo lookup: descriptor = tbl[(clut<<9 | code)*2]. The table stops at
     * GFX_SP_COMBO_CLUTS cluts (no sprite uses a higher one): treat any higher
     * clut as an unused combo, exactly what the old full-size table held there.
@@ -2605,13 +2832,14 @@ spr_emit:
     * _ATTR b3 ("yflip" in the OSD spec) is the HORIZONTAL flip here -> MD Hflip
     * (b11), and b2 ("xflip") is the VERTICAL flip -> MD Vflip (b12). Matches the
     * Amiga port (amiga.68k ~2614); fixes mirrored explosion frames.
+    * (tate: the arcade's own axes - b3 = Vflip, b2 = Hflip)
     moveq   #0,d2
     btst    #3,d5
     beq.b   1f
-    bset    #11,d2
+    bset    #BGF_B7,d2
 1:  btst    #2,d5
     beq.b   2f
-    bset    #12,d2
+    bset    #BGF_B6,d2
 2:  eor.w   d2,d4
     * write SAT entry
     move.w  (a7)+,d3

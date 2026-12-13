@@ -59,7 +59,11 @@
     .equ    VDPR14, 0x8E00
     .equ    VDPR15, 0x8F02                      | autoincrement 2
     .equ    VDPR16, 0x9011                      | plane size 64x64
+    .ifdef  TATE
+    .equ    VDPR17, 0x9100                      | tate: no window (no side panel)
+    .else
     .equ    VDPR17, 0x9191                      | window: right side, x>=272 (17*16)
+    .endif
     .equ    VDPR18, 0x9200                      | window Y: full height
 
 * VDP command address macros (control port longword formats)

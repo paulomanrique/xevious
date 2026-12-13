@@ -1,9 +1,12 @@
 """Build the Mega Drive port of Xevious.
 
-Usage: py build_md.py [debug]
+Usage: py build_md.py [debug] [tate]
 - assembles core + megadrive OSD layer with the SGDK m68k-elf toolchain
 - links with src/megadrive/megadrive.x, extracts binary, pads + checksums
 Output: bin/xevious_md-<VERSION>.bin (+ xevious_md.map, listings in obj/md)
+tate: the vertical-monitor build (TATE=1, graphics from src/megadrive/tate,
+made by convert_graphics_md.py --tate and make_namco_logo.py --tate):
+bin/xevious_md_tate-<VERSION>.bin, objects in obj/md_tate
 
 The game core is linked in once src/megadrive/graphics_md.68k has been
 generated (M2+); before that the skeleton platform layer builds alone.
@@ -27,21 +30,26 @@ else:
 
 VERSION = "alpha-0.05"
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
-OBJ = os.path.join(ROOT, "obj", "md")
-BIN = os.path.join(ROOT, "bin")
-ROM = os.path.join(BIN, "xevious_md-%s.bin" % VERSION)
-
 DEBUG = "debug" in sys.argv[1:]
+TATE = "tate" in sys.argv[1:]
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+OBJ = os.path.join(ROOT, "obj", "md_tate" if TATE else "md")
+BIN = os.path.join(ROOT, "bin")
+ROM = os.path.join(BIN, "xevious_md%s-%s.bin" % ("_tate" if TATE else "", VERSION))
 
 COMMON_FLAGS = [
     "-m68000", "--register-prefix-optional",
+    # tate: the tate graphics shadow the normal ones (searched first)
+    *(["-I", "src/megadrive/tate"] if TATE else []),
     "-I", "src", "-I", "src/megadrive",
     "--defsym", "__megadrive__=1",
     "--defsym", "RELEASE=1",
 ]
 if DEBUG:
     COMMON_FLAGS += ["--defsym", "DEBUG=1"]
+if TATE:
+    COMMON_FLAGS += ["--defsym", "TATE=1"]
 # pass through extra assembler symbols: py build_md.py [debug] --defsym NAME=V ...
 _args = sys.argv[1:]
 for _i, _a in enumerate(_args):

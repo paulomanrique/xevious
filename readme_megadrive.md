@@ -31,6 +31,27 @@ in the options screen turns it off; it is on at power-up. The MD build has
 no bezel: the art needs ~256 unique tiles and a palette line of its own, and
 the MD VRAM and all four palette lines are already in use.
 
+### Tate builds
+
+`py build_md.py tate` and `py build_32x.py tate` make a second pair of ROMs,
+`bin/xevious_md_tate-<version>.bin` and `bin/xevious_32x_tate-<version>.32x`,
+for a TV turned 90 degrees clockwise (like the arcade monitor). They show the
+arcade's native 288x224 raster: the whole 288-line field with no window onto
+it, and the arcade's own score bar on top and lives row at the bottom instead
+of the side panel. The 16 px left over at each end of the 320-px line are
+black. The boot logo, menus, options screen and easter egg are all upright
+for the turned TV, so nobody has to read a sideways menu to switch modes. The
+32X tate build has no bezel (there are no side bars) and no BEZEL option.
+
+Nothing in the game logic changes. `convert_graphics_md.py --tate` and
+`make_namco_logo.py --tate` turn every pattern 90 degrees counter-clockwise
+into `src/megadrive/tate/` and `src/sega32x/src/tate/`, which the tate builds
+search first; the platform layer (`TATE` in `megadrive.68k` and the SH-2
+`main.c`) turns every position the same way. A tate frame turned back matches
+the normal build's frame pixel for pixel wherever both show the field. The
+busiest scene (the Andor Genesis) peaks at 17 sprites on one MD scanline (the
+limit is 20).
+
 ## Controls (3-button pad)
 
 | Input | Action |
@@ -52,6 +73,9 @@ py assets/megadrive/convert_sounds_md.py     # WAVs -> 16 kHz PCM samples
 py tools/extract_tabvol.py                   # PCM4 volume table (once)
 py build_md.py                               # assemble + link + checksum
 ```
+
+For the tate build add `--tate` to `convert_graphics_md.py` and
+`make_namco_logo.py`, then `py build_md.py tate` (`make -f makefile.md tate`).
 
 `make -f makefile.md` runs all of the above. Output: `bin/xevious_md-<version>.bin`
 (1 MB, region JUE / region-free). `py build_md.py debug` builds a faster-to-
