@@ -12,6 +12,12 @@
  *
  * COMM2 != 0 -> the "modo cheteiro" Konami egg: a full-screen 255-colour image.
  *
+ * TATE (build_32x.py tate): the screen is the arcade's native 288x224 raster
+ * for a TV turned clockwise (see megadrive.68k). The sprites, font, egg and
+ * logo come pre-turned; there is no bezel, and the 16 px on each side of the
+ * 288-px field are cleared after the sprites so the MD's opaque mask shows.
+ * The HUD list carries the arcade's own HUD cells (up to 84).
+ *
  * The marsdev boot fails to release the slave SH-2 (it clears the wrong
  * address), so we clear COMM4 here to let the slave's sound code run.
  */
@@ -25,8 +31,10 @@ extern const unsigned char  gfx_32x_font[];         /* 256 chars * 8 bytes, 1bpp
 extern const unsigned int   gfx_egg_32x[];          /* 320*224 bytes (8bpp) */
 extern const unsigned short gfx_egg_32x_pal[255];
 extern const unsigned int   gfx_namco_32x[];        /* 320*224 bytes: 1=black, 2=red */
+#ifndef TATE
 extern const unsigned int   gfx_bezel_32x[];        /* 224 rows * (48+48) bytes */
 extern const unsigned short gfx_bezel_32x_pal[127]; /* CRAM 129..255 */
+#endif
 
 #define SPLASH_FRAMES 180                           /* boot logo: ~3s at 60Hz */
 
@@ -47,7 +55,13 @@ extern const unsigned short gfx_bezel_32x_pal[127]; /* CRAM 129..255 */
  * not compete with the sprite blits for the cartridge bus. */
 #define BAR_LONGS 12                                /* 48 px = 12 longs */
 #define PF_LONGS  56                                /* 224 px = 56 longs */
+#ifdef TATE
+#define HUD_MAX   84                                /* 3 HUD rows x 28 cells */
+#define MASK_LONGS 4                                /* tate: 16 px each side */
+#else
+#define HUD_MAX   80
 static unsigned int bezel_ram[224 * BAR_LONGS * 2];
+#endif
 #define DISPMODE_32X (MARS_VDP_PRIO_68K | MARS_224_LINES | MARS_VDP_MODE_256)
 
 static volatile unsigned char *fb_pixels(void)
@@ -62,8 +76,10 @@ static void load_sprite_palette(void)
     cram[0] = COLOR(0, 0, 0);
     for (i = 0; i < 128; i++)
         cram[i + 1] = gfx_32x_palette[i] | THRU;
+#ifndef TATE
     for (i = 0; i < 127; i++)                       /* bezel; 200/201 are the HUD */
         cram[BEZEL_CRAM + i] = gfx_bezel_32x_pal[i] | THRU;
+#endif
     cram[HUD_WHITE] = COLOR(31, 31, 31) | THRU;     /* HUD scores/digits */
     cram[HUD_RED]   = COLOR(31,  0,  0) | THRU;     /* HUD arcade labels */
 }
@@ -85,6 +101,21 @@ static void clear_transparent(void)
         fb32[i] = 0;
 }
 
+#ifdef TATE
+/* tate: clear the 16 px outside each end of the 288-px field (sprites that
+ * cross the edge), so the MD plane A mask shows there */
+static void clear_mask(void)
+{
+    volatile unsigned int *fb32 = (volatile unsigned int *)fb_pixels();
+    int y, i;
+    for (y = 0; y < 224; y++, fb32 += 80)
+        for (i = 0; i < MASK_LONGS; i++)
+        {
+            fb32[i] = 0;
+            fb32[80 - MASK_LONGS + i] = 0;
+        }
+}
+#else
 /* bezel on: clear only the playfield; the bars are repainted after the
  * sprites, so a sprite crossing the playfield edge goes under the bezel */
 static void clear_playfield(void)
@@ -108,6 +139,7 @@ static void blit_bezel(void)
             fb32[BAR_LONGS + PF_LONGS + i] = src[BAR_LONGS + i];
         }
 }
+#endif
 
 static void blit_egg(void)
 {
@@ -207,7 +239,9 @@ static void blit_char(int ch, int px, int py, unsigned char color)
 int main(void)
 {
     int egg = 0;
+#ifndef TATE
     int bezel;
+#endif
     int s;
 
     MARS_SYS_COMM4 = 0;                     /* release the slave SH-2 (sound) */
@@ -225,8 +259,10 @@ int main(void)
         Hw32xScreenFlip(1);
     }
 
+#ifndef TATE
     for (s = 0; s < 224 * BAR_LONGS * 2; s++)
         bezel_ram[s] = gfx_bezel_32x[s];
+#endif
     load_sprite_palette();
     MARS_SYS_COMM0 = 0;
 
@@ -249,8 +285,12 @@ int main(void)
 
             n = DL[0];
             if (n > 256) n = 256;
+#ifdef TATE
+            clear_transparent();
+#else
             bezel = BEZEL_ON;
             if (bezel) clear_playfield(); else clear_transparent();
+#endif
             for (i = n - 1; i >= 0; i--)
             {
                 int x = (short)DL[1 + i * 4 + 0];
@@ -259,11 +299,14 @@ int main(void)
                 int fl =        DL[1 + i * 4 + 3];
                 blit_frame(f, x, y, fl);
             }
+#ifdef TATE
+            clear_mask();
+#endif
             /* arcade HUD: text on top of the sprites (the 32X layer covers the
              * MD, so the HUD cannot live on the Mega Drive planes) */
             {
                 int hn = HUD[0], j;
-                if (hn > 80) hn = 80;
+                if (hn > HUD_MAX) hn = HUD_MAX;
                 for (j = 0; j < hn; j++)
                 {
                     int hx = (short)HUD[1 + j * 3 + 0];
@@ -272,7 +315,9 @@ int main(void)
                     blit_char(hw & 0xFF, hx, hy, hw >> 8);
                 }
             }
+#ifndef TATE
             if (bezel) blit_bezel();
+#endif
             Hw32xScreenFlip(1);
             MARS_SYS_COMM0 = 0;
         }

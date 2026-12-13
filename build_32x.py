@@ -16,7 +16,9 @@ One .32x ROM holds two programs:
 The toolchain (m68k-elf + sh-elf, gcc 15.2.0) lives in WSL Arch under ~/mars
 (see the sega-32x-toolchain memory). Output: bin/xevious_32x-<VERSION>.32x
 
-Usage: py build_32x.py [debug]
+Usage: py build_32x.py [debug] [tate]
+tate: the vertical-monitor build (TATE=1; graphics from src/megadrive/tate and
+src/sega32x/src/tate, no bezel): bin/xevious_32x_tate-<VERSION>.32x
 """
 import os
 import subprocess
@@ -26,6 +28,7 @@ VERSION = "alpha-0.05"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEBUG = "debug" in sys.argv[1:]
+TATE = "tate" in sys.argv[1:]
 
 
 ON_WINDOWS = os.name == "nt"
@@ -41,7 +44,7 @@ def wsl(cmd, capture=False):
 # project root as seen by bash (a WSL /mnt path on Windows)
 PROJ = (wsl('wslpath -a "%s"' % HERE, capture=True).stdout.strip()
         if ON_WINDOWS else HERE)
-OBJ = PROJ + "/obj/32x"
+OBJ = PROJ + ("/obj/32x_tate" if TATE else "/obj/32x")
 SEGA = PROJ + "/src/sega32x"
 
 # --- toolchain: marsdev's mars.sh ($MARSDEV, ~/mars, or /opt/toolchains/mars) ---
@@ -54,10 +57,13 @@ SHCC = "sh-elf-gcc"
 SHOBJC = "sh-elf-objcopy"
 
 MDFLAGS = ("-m68000 --register-prefix-optional "
+           + ("-I src/megadrive/tate " if TATE else "") +
            "-I src -I src/megadrive "
            "--defsym __megadrive__=1 --defsym __sega32x__=1 --defsym RELEASE=1")
 if DEBUG:
     MDFLAGS += " --defsym DEBUG=1"
+if TATE:
+    MDFLAGS += " --defsym TATE=1"
 # pass through extra assembler symbols: py build_32x.py [debug] --defsym NAME=V ...
 _args = sys.argv[1:]
 for _i, _a in enumerate(_args):
@@ -87,8 +93,16 @@ SH_SFILES = ["src/gfx_32x_data.s",    # incbins gfx_32x_palette/sprites
              "src/gfx_egg_32x.s",     # incbins the 255-colour "cheteiro" egg image
              "src/gfx_bezel_32x.s",   # incbins the side-bar bezel (assets/bezel)
              "src/snd_32x.s"]         # incbins the PCM sample blob + table
+if TATE:
+    # tate: the turned graphics (src/tate), and no bezel - its side bars do not
+    # exist on a vertical screen
+    SH_SFILES = ["src/tate/gfx_32x_data.s", "src/tate/gfx_32x_font.s",
+                 "src/tate/gfx_namco_32x.s", "src/tate/gfx_egg_32x.s",
+                 "src/snd_32x.s"]
 SHCC_FLAGS = ("-m2 -mb -std=c99 -ffreestanding -Wall -O2 -fomit-frame-pointer "
               "-I src/sega32x/src -I src/sega32x/inc")
+if TATE:
+    SHCC_FLAGS += " -DTATE"
 if DEBUG:
     SHCC_FLAGS = SHCC_FLAGS.replace("-O2", "-Og -g -DDEBUG")
 
@@ -101,7 +115,8 @@ def run(label, cmd):
 
 def main():
     wsl("mkdir -p '%s'" % OBJ)
-    print("[32x] building Xevious 32X (%s)" % ("debug" if DEBUG else "release"))
+    print("[32x] building Xevious 32X (%s%s)" % ("debug" if DEBUG else "release",
+                                                ", tate" if TATE else ""))
 
     # ---- 68000: crt0 (vectors + MD header) ----
     run("crt0 as", "%s %s '%s/m68k_crt0.s' -o '%s/m68k_crt0.o'" % (MDAS, MDFLAGS, SEGA, OBJ))
@@ -140,7 +155,7 @@ def main():
     print("  sh-2  -> xevious_32x.elf")
 
     # ---- pack the ROM ----
-    rom = "bin/xevious_32x-%s.32x" % VERSION
+    rom = "bin/xevious_32x%s-%s.32x" % ("_tate" if TATE else "", VERSION)
     run("objcopy", "%s -O binary '%s/xevious_32x.elf' '%s/temp.bin'" % (SHOBJC, OBJ, OBJ))
     run("pad", "dd if='%s/temp.bin' of='%s/%s' bs=8192 conv=sync 2>/dev/null"
         % (OBJ, PROJ, rom))
